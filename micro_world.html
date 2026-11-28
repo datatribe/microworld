@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Micro World</title>
+    <style>
+        :root {
+            color-scheme: dark;
+            font-family: system-ui, sans-serif;
+            background: #101820;
+            color: #e6edf3;
+        }
+
+        body {
+            box-sizing: border-box;
+            margin: 0 auto;
+            max-width: 1040px;
+            padding: 20px;
+        }
+
+        header {
+            align-items: baseline;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px 24px;
+            justify-content: space-between;
+        }
+
+        h1 {
+            font-size: 1.35rem;
+            margin: 0;
+        }
+
+        #reset {
+            background: #2563eb;
+            border: 0;
+            border-radius: 5px;
+            color: #fff;
+            cursor: pointer;
+            font: inherit;
+            padding: 8px 14px;
+        }
+
+        #reset:hover {
+            background: #1d4ed8;
+        }
+
+        #reset:disabled {
+            cursor: not-allowed;
+            opacity: 0.6;
+        }
+
+        #stats, #status {
+            color: #a9b7c6;
+            font-variant-numeric: tabular-nums;
+        }
+
+        canvas {
+            background: #0b1118;
+            border: 1px solid #344454;
+            border-radius: 6px;
+            display: block;
+            height: auto;
+            margin: 18px auto;
+            max-width: 100%;
+            width: 960px;
+        }
+
+        #legend {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px 20px;
+            justify-content: center;
+        }
+
+        .legend-item {
+            align-items: center;
+            display: inline-flex;
+            gap: 7px;
+        }
+
+        .marker {
+            font-family: monospace;
+            font-weight: 700;
+        }
+
+        .agent { color: #22d3ee; }
+        .food { color: #4ade80; }
+        .material { color: #facc15; }
+        .producer { color: #e879f9; }
+        .overlap { color: #f87171; }
+        .dead { color: #fff; }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>Micro World</h1>
+        <div id="stats">Waiting for simulation…</div>
+        <div id="status">Connecting</div>
+        <button id="reset" type="button" disabled>Reset</button>
+    </header>
+    <canvas id="world" aria-label="Micro World simulation grid"></canvas>
+    <section id="legend" aria-label="World legend">
+        <span class="legend-item"><span class="marker agent">10</span> Agent energy</span>
+        <span class="legend-item"><span class="marker food">F</span> Food</span>
+        <span class="legend-item"><span class="marker material">M</span> Material</span>
+        <span class="legend-item"><span class="marker producer">P</span> Producer</span>
+        <span class="legend-item"><span class="marker overlap">*</span> Overlap</span>
+        <span class="legend-item"><span class="marker dead">X</span> Dead agent</span>
+    </section>
+    <script>
+        const canvas = document.querySelector("#world");
+        const context = canvas.getContext("2d");
+        const stats = document.querySelector("#stats");
+        const status = document.querySelector("#status");
+        const resetButton = document.querySelector("#reset");
+        const colors = {
+            agent: "#22d3ee",
+            food: "#4ade80",
+            material: "#facc15",
+            producer: "#e879f9",
+            overlap: "#f87171",
+            deadAgent: "#ffffff",
+        };
+        let latestState;
+        let transitionStartPositions = [];
+        let transitionStartedAt = 0;
+        let animationFrameQueued = false;
+        let socket;
+
+        function getAnimationProgress(now) {
+            if (!latestState || !transitionStartPositions.length) return 1;
+            const elapsed = now - transitionStartedAt;
+            return Math.min(1, elapsed / latestState.animationDurationMs);
+        }
+
+        function getInterpolatedAgentPositions(now) {
+            const progress = getAnimationProgress(now);
+            const easedProgress = progress * progress * (3 - 2 * progress);
+            return latestState.agents.map((agent, index) => {
+                const start = transitionStartPositions[index] || agent;
+                return {
+                    x: start.x + (agent.x - start.x) * easedProgress,
+                    y: start.y + (agent.y - start.y) * easedProgress,
+                };
+            });
+        }
+
+        function draw(state, agentPositions) {
+            const ratio = window.devicePixelRatio || 1;
+            const bounds = canvas.getBoundingClientRect();
+            canvas.width = Math.round(bounds.width * ratio);
+            canvas.height = Math.round(bounds.width * ratio);
+            context.setTransform(ratio, 0, 0, ratio, 0, 0);
+
+            const width = bounds.width;
+            const height = bounds.width;
+            context.fillStyle = "#0b1118";
+            context.fillRect(0, 0, width, height);
+
+            const margin = 36;
+            const cellSize = Math.min(
+                (width - margin * 2) / state.xSize,
+                (height - margin * 2) / state.ySize,
+            );
+            const gridWidth = cellSize * state.xSize;
+            const gridHeight = cellSize * state.ySize;
+            const left = (width - gridWidth) / 2;
+            const top = (height - gridHeight) / 2;
+            const cells = Array.from({ length: state.ySize }, () =>
+                Array.from({ length: state.xSize }, () => ({ symbol: "", color: "" })),
+            );
+            // Static entities remain on the grid while agent markers tween above them.
+            const place = (x, y, symbol, color) => {
+                if (cells[y][x].symbol === "") {
+                    cells[y][x] = { symbol, color };
+                } else {
+                    cells[y][x] = { symbol: "*", color: colors.overlap };
+                }
+            };
+
+            state.machines.forEach(machine => place(machine.x, machine.y, "P", colors.producer));
+            state.resources.forEach(resource => place(
+                resource.x,
+                resource.y,
+                resource.resourceType === "food" ? "F" : "M",
+                resource.resourceType === "food" ? colors.food : colors.material,
+            ));
+
+            context.font = `${Math.max(9, cellSize * 0.62)}px ui-monospace, monospace`;
+            context.textAlign = "center";
+            context.textBaseline = "middle";
+            for (let y = 0; y < state.ySize; y += 1) {
+                for (let x = 0; x < state.xSize; x += 1) {
+                    const cell = cells[y][x];
+                    if (!cell.symbol) continue;
+                    context.fillStyle = cell.color;
+                    context.fillText(
+                        cell.symbol,
+                        left + (x + 0.5) * cellSize,
+                        top + (y + 0.5) * cellSize,
+                        cellSize,
+                    );
+                }
+            }
+
+            context.strokeStyle = "#263442";
+            context.lineWidth = 1;
+            context.beginPath();
+            for (let x = 0; x <= state.xSize; x += 1) {
+                const position = left + x * cellSize;
+                context.moveTo(position, top);
+                context.lineTo(position, top + gridHeight);
+            }
+            for (let y = 0; y <= state.ySize; y += 1) {
+                const position = top + y * cellSize;
+                context.moveTo(left, position);
+                context.lineTo(left + gridWidth, position);
+            }
+            context.stroke();
+
+            agentPositions.forEach((position, index) => {
+                const agent = state.agents[index];
+                const isAtCell = Number.isInteger(position.x) && Number.isInteger(position.y);
+                const sharesCellWithAgent = isAtCell && agentPositions.some((other, otherIndex) =>
+                    otherIndex !== index && other.x === position.x && other.y === position.y,
+                );
+                const sharesCellWithStaticEntity = isAtCell && cells[position.y][position.x].symbol !== "";
+                const overlaps = sharesCellWithAgent || sharesCellWithStaticEntity;
+                context.fillStyle = overlaps
+                    ? colors.overlap
+                    : agent.energy <= 0
+                        ? colors.deadAgent
+                        : colors.agent;
+                context.fillText(
+                    overlaps ? "*" : agent.energy <= 0 ? "X" : String(agent.energy),
+                    left + (position.x + 0.5) * cellSize,
+                    top + (position.y + 0.5) * cellSize,
+                    cellSize,
+                );
+            });
+
+            stats.textContent =
+                `World ${state.xSize} × ${state.ySize} · Turn ${state.turn} · Population ${state.population}`;
+            status.textContent = state.finished ? "Simulation ended: all agents have died" : "Running";
+        }
+
+        function animate(now) {
+            animationFrameQueued = false;
+            if (!latestState) return;
+
+            const progress = getAnimationProgress(now);
+            draw(latestState, getInterpolatedAgentPositions(now));
+            if (progress < 1) {
+                animationFrameQueued = true;
+                requestAnimationFrame(animate);
+            }
+        }
+
+        function receiveState(state) {
+            const now = performance.now();
+            const isNextTurn = latestState && state.turn > latestState.turn;
+            transitionStartPositions = isNextTurn
+                ? getInterpolatedAgentPositions(now)
+                : state.agents.map(agent => ({ x: agent.x, y: agent.y }));
+            latestState = state;
+            transitionStartedAt = now;
+            if (!animationFrameQueued) {
+                animationFrameQueued = true;
+                requestAnimationFrame(animate);
+            }
+        }
+
+        function connect() {
+            const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+            socket = new WebSocket(`${scheme}//${location.host}/ws`);
+            socket.addEventListener("open", () => {
+                status.textContent = "Connected";
+                resetButton.disabled = false;
+            });
+            socket.addEventListener("message", event => receiveState(JSON.parse(event.data)));
+            socket.addEventListener("close", () => {
+                status.textContent = "Disconnected; reconnecting…";
+                resetButton.disabled = true;
+                setTimeout(connect, 1000);
+            });
+        }
+
+        resetButton.addEventListener("click", () => {
+            if (socket?.readyState === WebSocket.OPEN) {
+                socket.send("reset");
+            }
+        });
+        window.addEventListener("resize", () => {
+            if (latestState) draw(latestState, getInterpolatedAgentPositions(performance.now()));
+        });
+        connect();
+    </script>
+</body>
+</html>
