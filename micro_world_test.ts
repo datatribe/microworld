@@ -1,0 +1,227 @@
+import { Agent, isWorldFull, updateWorld, type World } from "./micro_world.ts";
+
+function createWorld(agents: Agent[], xSize = 40, ySize = 40): World {
+    return {
+        agents,
+        resources: [],
+        machines: [],
+        foodMessages: [],
+        xSize,
+        ySize,
+        turn: 0,
+    };
+}
+
+function withRandomValue<T>(value: number, run: () => T): T {
+    const originalRandom = Math.random;
+    Math.random = () => value;
+    try {
+        return run();
+    } finally {
+        Math.random = originalRandom;
+    }
+}
+
+Deno.test("adjacent ready agents meet and stay together after a failed reproduction attempt", () => {
+    withRandomValue(0.999999, () => {
+        const agents = [new Agent(20, 20), new Agent(21, 20)];
+        agents.forEach((agent) => agent.experience = 7);
+        const world = createWorld(agents);
+
+        updateWorld(world);
+
+        if (agents[0].x !== agents[1].x || agents[0].y !== agents[1].y) {
+            throw new Error("Adjacent ready agents failed to come together");
+        }
+        if (world.agents.length !== 2) {
+            throw new Error(
+                `Expected the failed reproduction attempt to leave 2 agents, got ${world.agents.length}`,
+            );
+        }
+    });
+});
+
+Deno.test("nearby agents do not make an agent avoid its resource target", () => {
+    withRandomValue(0, () => {
+        const agent = new Agent(20, 20);
+        const nearbyAgent = new Agent(21, 20);
+        const world = createWorld([agent, nearbyAgent]);
+        world.resources.push({ x: 20, y: 18, resourceType: "material" });
+
+        agent.decide(world, true);
+
+        if (agent.x !== 20 || agent.y !== 19) {
+            throw new Error(
+                `Expected agent to move toward material despite nearby agent, got (${agent.x}, ${agent.y})`,
+            );
+        }
+    });
+});
+
+Deno.test("agents collect only the top resource from a stack", () => {
+    withRandomValue(0, () => {
+        const agent = new Agent(20, 20);
+        const world = createWorld([agent]);
+        world.resources = [
+            { x: 20, y: 20, resourceType: "food" },
+            { x: 20, y: 20, resourceType: "material" },
+        ];
+
+        agent.decide(world, true);
+
+        if (agent.experience !== 1 || agent.materials !== 0) {
+            throw new Error(
+                `Expected only the top food to be collected; got ${agent.experience} experience and ${agent.materials} materials`,
+            );
+        }
+        if (world.resources.length !== 1 || world.resources[0].resourceType !== "material") {
+            throw new Error("Expected the lower material to remain in the stack");
+        }
+    });
+});
+
+Deno.test("only one resource can be collected from a stacked cell per turn", () => {
+    withRandomValue(0, () => {
+        const agents = [new Agent(20, 20), new Agent(20, 20)];
+        const world = createWorld(agents);
+        world.resources = [
+            { x: 20, y: 20, resourceType: "food" },
+            { x: 20, y: 20, resourceType: "material" },
+        ];
+
+        updateWorld(world);
+
+        if (agents[0].experience + agents[1].experience !== 1) {
+            throw new Error("More than one resource was collected from the stack");
+        }
+        if (world.resources.length !== 1 || world.resources[0].resourceType !== "material") {
+            throw new Error("Expected the lower resource to remain until a later turn");
+        }
+    });
+});
+
+Deno.test("reproduction readiness indicator stays set until breeding", () => {
+    withRandomValue(0, () => {
+        const agent = new Agent(20, 20);
+        agent.experience = 7;
+        const world = createWorld([agent]);
+
+        updateWorld(world);
+        if (!agent.hasReachedReproductionReadiness) {
+            throw new Error("Expected readiness indicator after meeting the threshold");
+        }
+
+        agent.experience = 0;
+        updateWorld(world);
+        if (!agent.hasReachedReproductionReadiness) {
+            throw new Error("Readiness indicator cleared before breeding");
+        }
+    });
+});
+
+Deno.test("breeding clears both agents' readiness indicators", () => {
+    withRandomValue(0, () => {
+        const agents = [new Agent(20, 20), new Agent(20, 20)];
+        agents.forEach(agent => agent.experience = 7);
+        const world = createWorld(agents);
+
+        updateWorld(world);
+
+        if (world.agents.length !== 3) {
+            throw new Error(`Expected agents to breed, got ${world.agents.length} agents`);
+        }
+        if (agents.some(agent => agent.hasReachedReproductionReadiness)) {
+            throw new Error("Breeding did not clear the parents' readiness indicators");
+        }
+    });
+});
+
+Deno.test("agents keep moving without breeding at the population target", () => {
+    withRandomValue(0.5, () => {
+        const agents = Array.from({ length: 400 }, () => new Agent(20, 20));
+        agents.forEach((agent) => agent.experience = 7);
+        const world = createWorld(agents);
+
+        updateWorld(world);
+
+        if (world.agents.length !== 400) {
+            throw new Error(
+                `Expected population to remain at 400, got ${world.agents.length}`,
+            );
+        }
+        if (agents.every((agent) => agent.x === 20 && agent.y === 20)) {
+            throw new Error("Agents did not move at the population target");
+        }
+    });
+});
+
+Deno.test("grid is full when indicators occupy every cell", () => {
+    const agent = new Agent(0, 0);
+    const world = createWorld([agent], 2, 2);
+    world.resources = [
+        { x: 0, y: 0, resourceType: "food" },
+        { x: 1, y: 0, resourceType: "material" },
+    ];
+    world.machines = [
+        {
+            x: 0,
+            y: 1,
+            turnsUntilFood: 30,
+            productionsRemaining: 1,
+            owner: agent,
+        },
+        {
+            x: 1,
+            y: 1,
+            turnsUntilFood: 30,
+            productionsRemaining: 1,
+            owner: agent,
+        },
+    ];
+
+    if (!isWorldFull(world)) {
+        throw new Error("Expected indicators to fill all four cells");
+    }
+});
+
+Deno.test("overlapping indicators do not make a grid full", () => {
+    const agent = new Agent(0, 0);
+    const world = createWorld([agent], 2, 2);
+    world.resources = [
+        { x: 0, y: 0, resourceType: "food" },
+        { x: 0, y: 0, resourceType: "material" },
+    ];
+    world.machines = [
+        {
+            x: 0,
+            y: 0,
+            turnsUntilFood: 30,
+            productionsRemaining: 1,
+            owner: agent,
+        },
+    ];
+
+    if (isWorldFull(world)) {
+        throw new Error(
+            "Expected overlapping indicators in one cell to leave empty cells",
+        );
+    }
+});
+
+Deno.test("a full grid does not advance the simulation", () => {
+    const agents = [new Agent(0, 0)];
+    const world = createWorld(agents, 2, 2);
+    world.resources = [
+        { x: 1, y: 0, resourceType: "food" },
+        { x: 0, y: 1, resourceType: "material" },
+        { x: 1, y: 1, resourceType: "food" },
+    ];
+
+    updateWorld(world);
+
+    if (world.turn !== 0) {
+        throw new Error(
+            `Expected full grid to remain at turn 0, got ${world.turn}`,
+        );
+    }
+});

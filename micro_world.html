@@ -15,8 +15,8 @@
         body {
             box-sizing: border-box;
             margin: 0 auto;
-            max-width: 1040px;
-            padding: 20px;
+            max-width: none;
+            padding: min(20px, 2.5vw);
         }
 
         header {
@@ -57,6 +57,7 @@
         }
 
         canvas {
+            box-sizing: border-box;
             background: #0b1118;
             border: 1px solid #344454;
             border-radius: 6px;
@@ -64,7 +65,7 @@
             height: auto;
             margin: 18px auto;
             max-width: 100%;
-            width: 960px;
+            width: 100%;
         }
 
         #legend {
@@ -85,12 +86,23 @@
             font-weight: 700;
         }
 
-        .agent { color: #22d3ee; }
+        .agent { color: #a4b8fa; }
         .food { color: #4ade80; }
         .material { color: #facc15; }
         .producer { color: #e879f9; }
-        .overlap { color: #f87171; }
         .dead { color: #fff; }
+        .agent-indicator, .dead-indicator {
+            border: 1px solid currentColor;
+            border-radius: 50%;
+            box-sizing: border-box;
+            display: inline-block;
+            height: 14px;
+            width: 14px;
+        }
+
+        .agent-indicator {
+            background: conic-gradient(currentColor 0 75%, transparent 75% 100%);
+        }
     </style>
 </head>
 <body>
@@ -102,12 +114,11 @@
     </header>
     <canvas id="world" aria-label="Micro World simulation grid"></canvas>
     <section id="legend" aria-label="World legend">
-        <span class="legend-item"><span class="marker agent">10</span> Agent energy</span>
-        <span class="legend-item"><span class="marker food">F</span> Food</span>
-        <span class="legend-item"><span class="marker material">M</span> Material</span>
-        <span class="legend-item"><span class="marker producer">P</span> Producer</span>
-        <span class="legend-item"><span class="marker overlap">*</span> Overlap</span>
-        <span class="legend-item"><span class="marker dead">X</span> Dead agent</span>
+        <span class="legend-item"><span class="marker agent agent-indicator" aria-hidden="true"></span> Agent energy</span>
+        <span class="legend-item"><span class="marker food">●</span> Food</span>
+        <span class="legend-item"><span class="marker material">◆</span> Material</span>
+        <span class="legend-item"><span class="marker producer">⚙︎</span> Producer</span>
+        <span class="legend-item"><span class="marker dead dead-indicator" aria-hidden="true"></span> Dead agent</span>
     </section>
     <script>
         const canvas = document.querySelector("#world");
@@ -116,12 +127,12 @@
         const status = document.querySelector("#status");
         const resetButton = document.querySelector("#reset");
         const colors = {
-            agent: "#22d3ee",
+            agent: "#a4b8fa",
             food: "#4ade80",
             material: "#facc15",
             producer: "#e879f9",
-            overlap: "#f87171",
             deadAgent: "#ffffff",
+            readyToReproduce: "#ef4444",
         };
         let latestState;
         let transitionStartPositions = [];
@@ -149,101 +160,246 @@
 
         function draw(state, agentPositions) {
             const ratio = window.devicePixelRatio || 1;
-            const bounds = canvas.getBoundingClientRect();
-            canvas.width = Math.round(bounds.width * ratio);
-            canvas.height = Math.round(bounds.width * ratio);
+            const margin = 36;
+            const gridExtent = state.xSize + state.ySize;
+            const bodyStyle = getComputedStyle(document.body);
+            const availableWidth = Math.min(
+                window.innerWidth * 0.95,
+                document.body.clientWidth -
+                    parseFloat(bodyStyle.paddingLeft) -
+                    parseFloat(bodyStyle.paddingRight),
+            );
+            const availableHeight = window.innerHeight * 0.95;
+            const cellHeight = Math.min(
+                (availableWidth - margin * 2) / gridExtent,
+                (availableHeight - margin * 2) * 2 / gridExtent,
+            );
+            const width = gridExtent * cellHeight + margin * 2;
+            const height = (state.xSize + state.ySize) * cellHeight / 2 + margin * 2;
+            canvas.style.width = `${width}px`;
+            canvas.style.height = `${height}px`;
+            canvas.width = Math.round(width * ratio);
+            canvas.height = Math.round(height * ratio);
             context.setTransform(ratio, 0, 0, ratio, 0, 0);
 
-            const width = bounds.width;
-            const height = bounds.width;
             context.fillStyle = "#0b1118";
             context.fillRect(0, 0, width, height);
 
-            const margin = 36;
-            const cellSize = Math.min(
-                (width - margin * 2) / state.xSize,
-                (height - margin * 2) / state.ySize,
-            );
-            const gridWidth = cellSize * state.xSize;
-            const gridHeight = cellSize * state.ySize;
-            const left = (width - gridWidth) / 2;
-            const top = (height - gridHeight) / 2;
+            const project = (x, y) => ({
+                x: width / 2 + (x - y) * cellHeight,
+                y: margin + (x + y) * cellHeight / 2,
+            });
             const cells = Array.from({ length: state.ySize }, () =>
-                Array.from({ length: state.xSize }, () => ({ symbol: "", color: "" })),
+                Array.from({ length: state.xSize }, () => []),
             );
-            // Static entities remain on the grid while agent markers tween above them.
+            const agentCells = Array.from({ length: state.ySize }, () =>
+                Array.from({ length: state.xSize }, () => []),
+            );
             const place = (x, y, symbol, color) => {
-                if (cells[y][x].symbol === "") {
-                    cells[y][x] = { symbol, color };
-                } else {
-                    cells[y][x] = { symbol: "*", color: colors.overlap };
-                }
+                cells[y][x].push({ symbol, color });
             };
 
-            state.machines.forEach(machine => place(machine.x, machine.y, "P", colors.producer));
+            for (let y = 0; y < state.ySize; y += 1) {
+                for (let x = 0; x < state.xSize; x += 1) {
+                    const top = project(x, y);
+                    const right = project(x + 1, y);
+                    const bottom = project(x + 1, y + 1);
+                    const left = project(x, y + 1);
+                    context.beginPath();
+                    context.moveTo(top.x, top.y);
+                    context.lineTo(right.x, right.y);
+                    context.lineTo(bottom.x, bottom.y);
+                    context.lineTo(left.x, left.y);
+                    context.closePath();
+                    context.fillStyle = (x + y) % 2 === 0 ? "#101a23" : "#0e171f";
+                    context.fill();
+                    context.strokeStyle = "#263442";
+                    context.lineWidth = 1;
+                    context.stroke();
+                }
+            }
+
+            state.machines.forEach(machine => place(machine.x, machine.y, "⚙︎", colors.producer));
             state.resources.forEach(resource => place(
                 resource.x,
                 resource.y,
-                resource.resourceType === "food" ? "F" : "M",
+                resource.resourceType === "food" ? "●" : "◆",
                 resource.resourceType === "food" ? colors.food : colors.material,
             ));
 
-            context.font = `${Math.max(9, cellSize * 0.62)}px ui-monospace, monospace`;
-            context.textAlign = "center";
-            context.textBaseline = "middle";
-            for (let y = 0; y < state.ySize; y += 1) {
-                for (let x = 0; x < state.xSize; x += 1) {
-                    const cell = cells[y][x];
-                    if (!cell.symbol) continue;
-                    context.fillStyle = cell.color;
+            const fontSize = Math.max(8, cellHeight * 0.9);
+            context.font = `${fontSize}px ui-monospace, monospace`;
+            const drawStack = (position, markers) => {
+                const spacing = fontSize * 0.3;
+                const maxVisibleMarkers = Math.max(1, Math.floor((cellHeight / 2) / spacing) + 1);
+                const visibleMarkers = markers.slice(0, maxVisibleMarkers);
+                context.shadowColor = "rgba(0, 0, 0, 0.85)";
+                context.shadowOffsetX = 1;
+                context.shadowOffsetY = 1;
+                for (let index = visibleMarkers.length - 1; index >= 0; index -= 1) {
+                    const marker = visibleMarkers[index];
+                    context.fillStyle = marker.color;
                     context.fillText(
-                        cell.symbol,
-                        left + (x + 0.5) * cellSize,
-                        top + (y + 0.5) * cellSize,
-                        cellSize,
+                        marker.symbol,
+                        position.x,
+                        position.y + index * spacing,
+                        cellHeight * 2,
                     );
                 }
-            }
+                context.shadowColor = "transparent";
+                context.shadowOffsetX = 0;
+                context.shadowOffsetY = 0;
+            };
+            const drawAgent = (position, energy) => {
+                if (energy <= 0) return;
 
-            context.strokeStyle = "#263442";
-            context.lineWidth = 1;
-            context.beginPath();
-            for (let x = 0; x <= state.xSize; x += 1) {
-                const position = left + x * cellSize;
-                context.moveTo(position, top);
-                context.lineTo(position, top + gridHeight);
-            }
-            for (let y = 0; y <= state.ySize; y += 1) {
-                const position = top + y * cellSize;
-                context.moveTo(left, position);
-                context.lineTo(left + gridWidth, position);
-            }
-            context.stroke();
+                const radius = cellHeight * state.agentCircleRadiusCellFactor;
+                const normalizedEnergy = Math.max(0, Math.min(1, energy / (state.maxEnergy ?? 10)));
+                const startAngle = -Math.PI / 2 + (1 - normalizedEnergy) * Math.PI * 2;
 
+                context.beginPath();
+                context.arc(position.x, position.y, radius, 0, Math.PI * 2);
+                context.fillStyle = "#0b1118";
+                context.fill();
+
+                if (normalizedEnergy > 0) {
+                    context.beginPath();
+                    context.moveTo(position.x, position.y);
+                    context.arc(position.x, position.y, radius, startAngle, Math.PI * 3 / 2);
+                    context.closePath();
+                    context.fillStyle = colors.agent;
+                    context.fill();
+                }
+
+                context.beginPath();
+                context.arc(position.x, position.y, radius, 0, Math.PI * 2);
+                context.strokeStyle = colors.agent;
+                context.lineWidth = Math.max(1, radius * 0.25);
+                context.stroke();
+            };
+
+            const drawReproductionHeart = position => {
+                const radius = cellHeight * state.agentCircleRadiusCellFactor;
+                const heartWidth = radius * 2.8;
+                const heartHeight = radius * 2.3;
+                const heartCenterY = position.y - radius * 1.8;
+                const heartTop = heartCenterY - heartHeight * 0.18;
+                const heartBottom = heartCenterY + heartHeight * 0.5;
+
+                context.beginPath();
+                context.moveTo(position.x, heartBottom);
+                context.bezierCurveTo(
+                    position.x - heartWidth * 0.1,
+                    heartCenterY + heartHeight * 0.25,
+                    position.x - heartWidth * 0.5,
+                    heartCenterY,
+                    position.x - heartWidth * 0.5,
+                    heartTop,
+                );
+                context.bezierCurveTo(
+                    position.x - heartWidth * 0.5,
+                    heartCenterY - heartHeight * 0.65,
+                    position.x - heartWidth * 0.05,
+                    heartCenterY - heartHeight * 0.6,
+                    position.x,
+                    heartCenterY - heartHeight * 0.25,
+                );
+                context.bezierCurveTo(
+                    position.x + heartWidth * 0.05,
+                    heartCenterY - heartHeight * 0.6,
+                    position.x + heartWidth * 0.5,
+                    heartCenterY - heartHeight * 0.65,
+                    position.x + heartWidth * 0.5,
+                    heartTop,
+                );
+                context.bezierCurveTo(
+                    position.x + heartWidth * 0.5,
+                    heartCenterY,
+                    position.x + heartWidth * 0.1,
+                    heartCenterY + heartHeight * 0.25,
+                    position.x,
+                    heartBottom,
+                );
+                context.closePath();
+                context.fillStyle = colors.readyToReproduce;
+                context.fill();
+            };
+            const drawDeadAgentCross = position => {
+                const radius = cellHeight * state.agentCircleRadiusCellFactor;
+                context.beginPath();
+                context.moveTo(position.x, position.y - radius * 1.35);
+                context.lineTo(position.x, position.y + radius * 1.35);
+                context.moveTo(position.x - radius * 0.4, position.y - radius * 0.8);
+                context.lineTo(position.x + radius * 0.4, position.y - radius * 0.8);
+                context.moveTo(position.x - radius * 0.75, position.y - radius * 0.15);
+                context.lineTo(position.x + radius * 0.75, position.y - radius * 0.15);
+                context.moveTo(position.x - radius * 0.55, position.y + radius * 0.55);
+                context.lineTo(position.x + radius * 0.55, position.y + radius * 0.75);
+                context.strokeStyle = colors.deadAgent;
+                context.lineWidth = Math.max(1.5, radius * 0.35);
+                context.lineCap = "round";
+                context.stroke();
+            };
+            context.textAlign = "center";
+            context.textBaseline = "middle";
+            const movingAgents = [];
+            const agentOverlays = [];
             agentPositions.forEach((position, index) => {
                 const agent = state.agents[index];
-                const isAtCell = Number.isInteger(position.x) && Number.isInteger(position.y);
-                const sharesCellWithAgent = isAtCell && agentPositions.some((other, otherIndex) =>
-                    otherIndex !== index && other.x === position.x && other.y === position.y,
-                );
-                const sharesCellWithStaticEntity = isAtCell && cells[position.y][position.x].symbol !== "";
-                const overlaps = sharesCellWithAgent || sharesCellWithStaticEntity;
-                context.fillStyle = overlaps
-                    ? colors.overlap
-                    : agent.energy <= 0
-                        ? colors.deadAgent
-                        : colors.agent;
-                context.fillText(
-                    overlaps ? "*" : agent.energy <= 0 ? "X" : String(agent.energy),
-                    left + (position.x + 0.5) * cellSize,
-                    top + (position.y + 0.5) * cellSize,
-                    cellSize,
-                );
+                const marker = {
+                    energy: agent.energy,
+                    hasReachedReproductionReadiness: agent.hasReachedReproductionReadiness,
+                };
+                if (Number.isInteger(position.x) && Number.isInteger(position.y)) {
+                    agentCells[position.y][position.x].push(marker);
+                } else {
+                    movingAgents.push({ position, marker });
+                }
+            });
+
+            for (let y = 0; y < state.ySize; y += 1) {
+                for (let x = 0; x < state.xSize; x += 1) {
+                    if (cells[y][x].length > 0) {
+                        drawStack(project(x + 0.5, y + 0.5), cells[y][x]);
+                    }
+                }
+            }
+            for (let y = 0; y < state.ySize; y += 1) {
+                for (let x = 0; x < state.xSize; x += 1) {
+                    if (agentCells[y][x].length > 0) {
+                        const position = project(x + 0.5, y + 0.5);
+                        const spacing = fontSize * 0.3;
+                        const maxVisibleAgents = Math.max(1, Math.floor((cellHeight / 2) / spacing) + 1);
+                        const visibleAgents = agentCells[y][x].slice(0, maxVisibleAgents);
+                        for (let index = visibleAgents.length - 1; index >= 0; index -= 1) {
+                            const agentPosition = { x: position.x, y: position.y + index * spacing };
+                            drawAgent(agentPosition, visibleAgents[index].energy);
+                            agentOverlays.push({ position: agentPosition, ...visibleAgents[index] });
+                        }
+                    }
+                }
+            }
+            movingAgents.forEach(({ position, marker }) => {
+                const agentPosition = project(position.x + 0.5, position.y + 0.5);
+                drawAgent(agentPosition, marker.energy);
+                agentOverlays.push({ position: agentPosition, ...marker });
+            });
+            agentOverlays.forEach(agent => {
+                if (agent.energy <= 0) {
+                    drawDeadAgentCross(agent.position);
+                } else if (state.breedingAvailable && agent.hasReachedReproductionReadiness) {
+                    drawReproductionHeart(agent.position);
+                }
             });
 
             stats.textContent =
                 `World ${state.xSize} × ${state.ySize} · Turn ${state.turn} · Population ${state.population}`;
-            status.textContent = state.finished ? "Simulation ended: all agents have died" : "Running";
+            const gridFull = state.gridFull || (state.finished && state.population > 0);
+            status.textContent = gridFull
+                ? "Simulation ended: grid is full"
+                : state.finished
+                    ? "Simulation ended: all agents have died"
+                    : "Running";
         }
 
         function animate(now) {

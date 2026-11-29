@@ -1,4 +1,5 @@
 const MAX_ENERGY = 10;
+const AGENT_CIRCLE_RADIUS_CELL_FACTOR = 0.3;
 const HUNGER_ENERGY_THRESHOLD = 5;
 const FOOD_ENERGY_GAIN = 5;
 const FOOD_EXPERIENCE_GAIN = 1;
@@ -17,9 +18,10 @@ const EXPERIENCE_PER_BONUS_MATERIAL = 5;
 const MINIMUM_MATERIALS_PER_SPAWN = 1;
 const MACHINE_FOOD_INTERVAL = 30;
 const MACHINE_FOOD_PER_PRODUCTION = 1;
-const MACHINE_PRODUCTION_COUNT = 5;
+const MACHINE_PRODUCTION_COUNT = 4;
 const INITIAL_RESOURCE_COUNT = 10;
 const INITIAL_FOOD_COUNT = 5;
+const INITIAL_MIN_AGENTS = 2;
 const INITIAL_MAX_AGENTS = 10;
 const INITIAL_MAX_EXTRA_RESOURCES = 10;
 const INITIAL_WORLD_WIDTH = 40;
@@ -28,7 +30,7 @@ const RANDOM_FOOD_PROBABILITY = 0.5;
 const SIMULATION_STEP_DELAY_MS = 100;
 const WEB_SERVER_PORT = 8000;
 
-type World = {
+export type World = {
     agents: Agent[],
     resources: Resource[],
     machines: Machine[],
@@ -104,13 +106,14 @@ function randomPosition(world: Pick<World, "xSize" | "ySize">): Position {
     };
 }
 
-class Agent {
+export class Agent {
     energy: number;
     x: number;
     y: number;
     materials: number;
     experience: number;
     movementSinceEnergyCost: number;
+    hasReachedReproductionReadiness: boolean;
     private exploredCells: Set<string>;
     private visitedCellHistory: string[];
     private searchTarget: { x: number; y: number } | undefined;
@@ -123,6 +126,7 @@ class Agent {
         this.materials = 0;
         this.experience = 0;
         this.movementSinceEnergyCost = 0;
+        this.hasReachedReproductionReadiness = false;
         const startingCell = this.cellKey(x, y);
         this.exploredCells = new Set([startingCell]);
         this.visitedCellHistory = [startingCell];
@@ -133,8 +137,11 @@ class Agent {
             this.experience > REPRODUCTION_EXPERIENCE_THRESHOLD;
     }
 
-    decide(world: World): void {
-        this.collectResources(world);
+    decide(world: World, canReproduce: boolean, collectedResourceCells = new Set<string>()): void {
+        this.collectResources(world, collectedResourceCells);
+        if (this.readyToReproduce) {
+            this.hasReachedReproductionReadiness = true;
+        }
         const existingFoodTarget = this.foodTarget;
         if (existingFoodTarget && !hasFoodAt(world, existingFoodTarget)) {
             this.foodTarget = undefined;
@@ -182,11 +189,11 @@ class Agent {
             // agent has run out of fuel
             return;
         }
-        const nearbyMate = this.readyToReproduce
+        const nearbyMate = canReproduce && this.readyToReproduce
             ? nearbyAgents.find(agent => agent.readyToReproduce)
             : undefined;
 
-        // Hungry agents prioritize food over breeding or keeping distance from others.
+        // Hungry agents prioritize food over breeding.
         const visibleFood = this.energy <= HUNGER_ENERGY_THRESHOLD
             ? nearestPosition(getVisibleResources(world, "food", this), this)
             : undefined;
@@ -199,27 +206,16 @@ class Agent {
             );
             nextMove = this.randomChoice(movesTowardFood);
         } else if (nearbyMate) {
-            if (nearbyMate.x === this.x && nearbyMate.y === this.y) {
+            const currentDistance = distanceBetween(nearbyMate, this);
+            if (currentDistance === 0) {
                 return;
             }
-
-            const currentDistance = distanceBetween(nearbyMate, this);
             const movesTowardMate = availableMoves.filter(move =>
                 distanceBetween(nearbyMate, move) < currentDistance,
             );
-            nextMove = this.randomChoice(this.getUnexploredMoves(movesTowardMate));
+            nextMove = this.randomChoice(movesTowardMate);
             if (!nextMove) {
                 nextMove = this.randomChoice(unexploredMoves);
-            }
-        } else if (nearbyAgents.length > 0) {
-            const nearestAgent = nearestPosition(nearbyAgents, this);
-            if (nearestAgent) {
-                const currentDistance = distanceBetween(nearestAgent, this);
-                const movesAway = availableMoves.filter(move =>
-                    distanceBetween(nearestAgent, move) > currentDistance,
-                );
-                const unexploredMovesAway = this.getUnexploredMoves(movesAway);
-                nextMove = this.randomChoice(unexploredMovesAway.length > 0 ? unexploredMovesAway : unexploredMoves);
             }
         } else {
             const targetType = this.energy > HUNGER_ENERGY_THRESHOLD ? "material" : "food";
@@ -252,7 +248,10 @@ class Agent {
                 this.movementSinceEnergyCost -= MOVES_PER_ENERGY_LOSS;
             }
             this.rememberCurrentCell();
-            this.collectResources(world);
+            this.collectResources(world, collectedResourceCells);
+            if (this.readyToReproduce) {
+                this.hasReachedReproductionReadiness = true;
+            }
         }
     }
 
@@ -351,36 +350,50 @@ class Agent {
         return choices.length > 0 ? choices[Math.floor(Math.random() * choices.length)] : undefined;
     }
 
-    private collectResources(world: World): void {
-        const collected = world.resources.filter(resource => resource.x === this.x && resource.y === this.y);
-        world.resources = world.resources.filter(resource => resource.x !== this.x || resource.y !== this.y);
+    private collectResources(world: World, collectedResourceCells: Set<string>): void {
+        const cellKey = `${this.x},${this.y}`;
+        if (collectedResourceCells.has(cellKey)) {
+            return;
+        }
 
-        for (const resource of collected) {
-            if (resource.resourceType === "food") {
-                this.energy = Math.min(MAX_ENERGY, this.energy + FOOD_ENERGY_GAIN);
-                this.experience += FOOD_EXPERIENCE_GAIN;
-                if (this.experience % FOODS_PER_MATERIAL_SPAWN === 0) {
-                    const materialCount = MINIMUM_MATERIALS_PER_SPAWN +
-                        Math.floor(this.experience / EXPERIENCE_PER_BONUS_MATERIAL);
-                    for (let i = 0; i < materialCount; i += 1) {
-                        world.resources.push({
-                            ...randomPosition(world),
-                            resourceType: "material",
-                        });
-                    }
-                }
-            } else {
-                this.materials += MATERIALS_PER_RESOURCE;
-                if (this.materials >= MATERIALS_PER_MACHINE) {
-                    this.materials -= MATERIALS_PER_MACHINE;
-                    world.machines.push({
-                        x: this.x,
-                        y: this.y,
-                        turnsUntilFood: MACHINE_FOOD_INTERVAL,
-                        productionsRemaining: MACHINE_PRODUCTION_COUNT,
-                        owner: this,
+        const resourceIndex = world.resources.findIndex(resource =>
+            resource.x === this.x && resource.y === this.y,
+        );
+        if (resourceIndex < 0) {
+            return;
+        }
+
+        const resource = world.resources[resourceIndex];
+        if (!resource) {
+            return;
+        }
+        collectedResourceCells.add(cellKey);
+        world.resources.splice(resourceIndex, 1);
+
+        if (resource.resourceType === "food") {
+            this.energy = Math.min(MAX_ENERGY, this.energy + FOOD_ENERGY_GAIN);
+            this.experience += FOOD_EXPERIENCE_GAIN;
+            if (this.experience % FOODS_PER_MATERIAL_SPAWN === 0) {
+                const materialCount = MINIMUM_MATERIALS_PER_SPAWN +
+                    Math.floor(this.experience / EXPERIENCE_PER_BONUS_MATERIAL);
+                for (let i = 0; i < materialCount; i += 1) {
+                    world.resources.push({
+                        ...randomPosition(world),
+                        resourceType: "material",
                     });
                 }
+            }
+        } else {
+            this.materials += MATERIALS_PER_RESOURCE;
+            if (this.materials >= MATERIALS_PER_MACHINE) {
+                this.materials -= MATERIALS_PER_MACHINE;
+                world.machines.push({
+                    x: this.x,
+                    y: this.y,
+                    turnsUntilFood: MACHINE_FOOD_INTERVAL,
+                    productionsRemaining: MACHINE_PRODUCTION_COUNT,
+                    owner: this,
+                });
             }
         }
     }
@@ -397,10 +410,13 @@ function initializeWorld(maxAgents: number, maxResources: number, width: number,
     validatePositiveInteger("maxResources", maxResources);
     validatePositiveInteger("width", width);
     validatePositiveInteger("height", height);
+    if (maxAgents < INITIAL_MIN_AGENTS) {
+        throw new RangeError(`maxAgents must be at least ${INITIAL_MIN_AGENTS}`);
+    }
 
     const randomInteger = (maxExclusive: number): number => Math.floor(Math.random() * maxExclusive);
     const bounds = { xSize: width, ySize: height };
-    const agentCount = randomInteger(maxAgents) + 1;
+    const agentCount = randomInteger(maxAgents - INITIAL_MIN_AGENTS + 1) + INITIAL_MIN_AGENTS;
     const agents = Array.from({ length: agentCount }, () => {
         const position = randomPosition(bounds);
         return new Agent(position.x, position.y);
@@ -429,7 +445,11 @@ function createInitialWorld(): World {
     );
 }
 
-function updateWorld(world: World): void {
+export function updateWorld(world: World): void {
+    if (isWorldFull(world)) {
+        return;
+    }
+
     world.turn += 1;
 
     for (const machine of world.machines) {
@@ -449,7 +469,9 @@ function updateWorld(world: World): void {
     world.machines = world.machines.filter(machine => machine.productionsRemaining > 0);
 
     const agentsAtTurnStart = [...world.agents];
-    agentsAtTurnStart.forEach(agent => agent.decide(world));
+    const canReproduce = agentsAtTurnStart.filter(agent => agent.energy > 0).length < POPULATION_BREEDING_TARGET;
+    const collectedResourceCells = new Set<string>();
+    agentsAtTurnStart.forEach(agent => agent.decide(world, canReproduce, collectedResourceCells));
     // Keep cooperative reports only while their food remains in the world.
     world.foodMessages = world.foodMessages.filter(message => hasFoodAt(world, message));
 
@@ -481,6 +503,8 @@ function updateWorld(world: World): void {
         first.experience -= REPRODUCTION_EXPERIENCE_COST;
         second.energy -= REPRODUCTION_ENERGY_COST;
         second.experience -= REPRODUCTION_EXPERIENCE_COST;
+        first.hasReachedReproductionReadiness = false;
+        second.hasReachedReproductionReadiness = false;
         world.agents.push(new Agent(first.x, first.y));
         livingPopulation += 1;
         pairedAgents.add(first);
@@ -488,30 +512,58 @@ function updateWorld(world: World): void {
     }
 }
 
+export function isWorldFull(world: World): boolean {
+    const occupiedCells = new Set<string>();
+    for (const agent of world.agents) {
+        occupiedCells.add(`${agent.x},${agent.y}`);
+    }
+    for (const resource of world.resources) {
+        occupiedCells.add(`${resource.x},${resource.y}`);
+    }
+    for (const machine of world.machines) {
+        occupiedCells.add(`${machine.x},${machine.y}`);
+    }
+    return occupiedCells.size >= world.xSize * world.ySize;
+}
+
 type RenderState = {
     xSize: number;
     ySize: number;
+    maxEnergy: number;
+    agentCircleRadiusCellFactor: number;
     turn: number;
     population: number;
+    breedingAvailable: boolean;
     animationDurationMs: number;
-    agents: { x: number; y: number; energy: number }[];
+    agents: { x: number; y: number; energy: number; hasReachedReproductionReadiness: boolean }[];
     resources: Resource[];
     machines: { x: number; y: number }[];
     finished: boolean;
+    gridFull: boolean;
 }
 
 function getRenderState(world: World): RenderState {
     const population = world.agents.filter(agent => agent.energy > 0).length;
+    const gridFull = isWorldFull(world);
     return {
         xSize: world.xSize,
         ySize: world.ySize,
+        maxEnergy: MAX_ENERGY,
+        agentCircleRadiusCellFactor: AGENT_CIRCLE_RADIUS_CELL_FACTOR,
         turn: world.turn,
         population,
+        breedingAvailable: population < POPULATION_BREEDING_TARGET,
         animationDurationMs: SIMULATION_STEP_DELAY_MS,
-        agents: world.agents.map(({ x, y, energy }) => ({ x, y, energy })),
+        agents: world.agents.map(agent => ({
+            x: agent.x,
+            y: agent.y,
+            energy: agent.energy,
+            hasReachedReproductionReadiness: agent.hasReachedReproductionReadiness,
+        })),
         resources: world.resources,
         machines: world.machines.map(({ x, y }) => ({ x, y })),
-        finished: population === 0,
+        finished: population === 0 || gridFull,
+        gridFull,
     };
 }
 
@@ -557,7 +609,7 @@ async function runWorld(world: World): Promise<void> {
 
     console.log(`Open http://localhost:${WEB_SERVER_PORT} to view the simulation.`);
     while (true) {
-        if (world.agents.some(agent => agent.energy > 0)) {
+        if (world.agents.some(agent => agent.energy > 0) && !isWorldFull(world)) {
             updateWorld(world);
         }
         broadcastWorldState();
@@ -565,5 +617,7 @@ async function runWorld(world: World): Promise<void> {
     }
 }
 
-const world = createInitialWorld();
-runWorld(world);
+if (import.meta.main) {
+    const world = createInitialWorld();
+    runWorld(world);
+}
