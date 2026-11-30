@@ -2,6 +2,8 @@
 
 Micro World is a small agent-based simulation written in TypeScript. It runs a
 world simulation in Deno and displays the live state in a browser canvas.
+<img width="1366" height="815" alt="image" src="https://github.com/user-attachments/assets/41b8d2ac-3ed7-4499-8ec7-2ff9dfda998b" />
+
 
 ## Requirements
 
