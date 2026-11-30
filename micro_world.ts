@@ -1,3 +1,4 @@
+// Simulation settings live here; render-related values are sent to the browser with each state.
 const MAX_ENERGY = 10;
 const AGENT_CIRCLE_RADIUS_CELL_FACTOR = 0.3;
 const HUNGER_ENERGY_THRESHOLD = 5;
@@ -19,21 +20,33 @@ const MINIMUM_MATERIALS_PER_SPAWN = 1;
 const MACHINE_FOOD_INTERVAL = 30;
 const MACHINE_FOOD_PER_PRODUCTION = 1;
 const MACHINE_PRODUCTION_COUNT = 4;
+const PRODUCER_OVERHEAT_TURNS = 10;
+const DEAD_AGENT_MARKER_LIFETIME_TURNS = 100;
 const INITIAL_RESOURCE_COUNT = 10;
 const INITIAL_FOOD_COUNT = 5;
 const INITIAL_MIN_AGENTS = 2;
 const INITIAL_MAX_AGENTS = 10;
 const INITIAL_MAX_EXTRA_RESOURCES = 10;
-const INITIAL_WORLD_WIDTH = 40;
-const INITIAL_WORLD_HEIGHT = 40;
+const INITIAL_WORLD_WIDTH = 20;
+const INITIAL_WORLD_HEIGHT = 20;
 const RANDOM_FOOD_PROBABILITY = 0.5;
-const SIMULATION_STEP_DELAY_MS = 100;
+const SIMULATION_STEP_DELAY_MS = 200;
 const WEB_SERVER_PORT = 8000;
+const NOT_FOUND_STATUS = 404;
+const RESET_REQUEST = "reset";
+const RESOURCE_TYPES = {
+    food: "food",
+    material: "material",
+} as const;
+
+type ResourceType = typeof RESOURCE_TYPES[keyof typeof RESOURCE_TYPES];
 
 export type World = {
     agents: Agent[],
     resources: Resource[],
     machines: Machine[],
+    producerOverheats: ProducerOverheat[],
+    explosions: Position[],
     foodMessages: FoodMessage[],
     xSize: number,
     ySize: number,
@@ -43,7 +56,7 @@ export type World = {
 type Resource = {
     x: number,
     y: number,
-    resourceType: "food" | "material"
+    resourceType: ResourceType
 }
 
 type FoodMessage = {
@@ -59,21 +72,29 @@ type Machine = {
     owner: Agent,
 }
 
+type ProducerOverheat = {
+    first: Machine,
+    second: Machine,
+    turnsRemaining: number,
+}
+
 type Position = {
     x: number,
     y: number,
 }
 
+// Movement uses straight-line distance; visibility uses the square range below.
 function distanceBetween(first: Position, second: Position): number {
     return Math.hypot(first.x - second.x, first.y - second.y);
 }
 
 function isWithinSight(origin: Position, target: Position): boolean {
+    // Sight extends this far along each axis, forming a square rather than a circle.
     return Math.abs(target.x - origin.x) <= SIGHT_RANGE &&
         Math.abs(target.y - origin.y) <= SIGHT_RANGE;
 }
 
-function getVisibleResources(world: World, resourceType: Resource["resourceType"], origin: Position): Resource[] {
+function getVisibleResources(world: World, resourceType: ResourceType, origin: Position): Resource[] {
     return world.resources.filter(resource =>
         resource.resourceType === resourceType && isWithinSight(origin, resource),
     );
@@ -87,9 +108,10 @@ function nearestPosition<T extends Position>(positions: T[], origin: Position): 
     undefined);
 }
 
+// A remembered food location is useful only while the resource is still present.
 function hasFoodAt(world: World, position: Position): boolean {
     return world.resources.some(resource =>
-        resource.resourceType === "food" &&
+        resource.resourceType === RESOURCE_TYPES.food &&
         resource.x === position.x &&
         resource.y === position.y,
     );
@@ -100,6 +122,7 @@ function hasPosition(positions: Position[], position: Position): boolean {
 }
 
 function randomPosition(world: Pick<World, "xSize" | "ySize">): Position {
+    // Multiplying by the dimension and flooring produces coordinates from 0 to size - 1.
     return {
         x: Math.floor(Math.random() * world.xSize),
         y: Math.floor(Math.random() * world.ySize),
@@ -114,6 +137,7 @@ export class Agent {
     experience: number;
     movementSinceEnergyCost: number;
     hasReachedReproductionReadiness: boolean;
+    deadAtTurn: number | undefined;
     private exploredCells: Set<string>;
     private visitedCellHistory: string[];
     private searchTarget: { x: number; y: number } | undefined;
@@ -127,6 +151,7 @@ export class Agent {
         this.experience = 0;
         this.movementSinceEnergyCost = 0;
         this.hasReachedReproductionReadiness = false;
+        this.deadAtTurn = undefined;
         const startingCell = this.cellKey(x, y);
         this.exploredCells = new Set([startingCell]);
         this.visitedCellHistory = [startingCell];
@@ -138,6 +163,7 @@ export class Agent {
     }
 
     decide(world: World, canReproduce: boolean, collectedResourceCells = new Set<string>()): void {
+        // Collect on the current cell before choosing a move, then again after moving.
         this.collectResources(world, collectedResourceCells);
         if (this.readyToReproduce) {
             this.hasReachedReproductionReadiness = true;
@@ -162,7 +188,7 @@ export class Agent {
 
         if (this.energy === MAX_ENERGY) {
             // Share sightings once; reports remain valid only while the food exists.
-            const visibleFood = getVisibleResources(world, "food", this);
+            const visibleFood = getVisibleResources(world, RESOURCE_TYPES.food, this);
             for (const food of visibleFood) {
                 if (!hasPosition(world.foodMessages, food)) {
                     world.foodMessages.push({
@@ -173,9 +199,6 @@ export class Agent {
             }
         }
 
-        const nearbyAgents = world.agents.filter(agent =>
-            agent !== this && distanceBetween(agent, this) <= SIGHT_RANGE,
-        );
         const availableMoves = [
             { x: this.x, y: this.y - 1 },
             { x: this.x + 1, y: this.y },
@@ -186,20 +209,26 @@ export class Agent {
 
         let nextMove: { x: number; y: number } | undefined;
         if (this.energy <= 0) {
-            // agent has run out of fuel
+            // Dead agents stay in the world for display, but no longer act.
+            this.deadAtTurn ??= world.turn;
             return;
         }
         const nearbyMate = canReproduce && this.readyToReproduce
-            ? nearbyAgents.find(agent => agent.readyToReproduce)
+            ? world.agents.find(agent =>
+                agent !== this &&
+                agent.readyToReproduce &&
+                distanceBetween(agent, this) <= SIGHT_RANGE,
+            )
             : undefined;
 
-        // Hungry agents prioritize food over breeding.
+        // Decision priority: visible/reported food, a nearby mate, preferred resources, exploration.
         const visibleFood = this.energy <= HUNGER_ENERGY_THRESHOLD
-            ? nearestPosition(getVisibleResources(world, "food", this), this)
+            ? nearestPosition(getVisibleResources(world, RESOURCE_TYPES.food, this), this)
             : undefined;
 
         const foodTarget = visibleFood ?? this.foodTarget;
         if (foodTarget) {
+            // Food movement uses Manhattan distance because agents move one grid edge at a time.
             const currentDistance = Math.abs(foodTarget.x - this.x) + Math.abs(foodTarget.y - this.y);
             const movesTowardFood = availableMoves.filter(move =>
                 Math.abs(foodTarget.x - move.x) + Math.abs(foodTarget.y - move.y) < currentDistance,
@@ -218,7 +247,9 @@ export class Agent {
                 nextMove = this.randomChoice(unexploredMoves);
             }
         } else {
-            const targetType = this.energy > HUNGER_ENERGY_THRESHOLD ? "material" : "food";
+            const targetType = this.energy > HUNGER_ENERGY_THRESHOLD
+                ? RESOURCE_TYPES.material
+                : RESOURCE_TYPES.food;
             const target = nearestPosition(getVisibleResources(world, targetType, this), this);
 
             if (target) {
@@ -246,6 +277,9 @@ export class Agent {
             if (this.movementSinceEnergyCost >= MOVES_PER_ENERGY_LOSS) {
                 this.energy = Math.max(0, this.energy - ENERGY_LOSS_PER_INTERVAL);
                 this.movementSinceEnergyCost -= MOVES_PER_ENERGY_LOSS;
+                if (this.energy === 0) {
+                    this.deadAtTurn = world.turn;
+                }
             }
             this.rememberCurrentCell();
             this.collectResources(world, collectedResourceCells);
@@ -256,6 +290,7 @@ export class Agent {
     }
 
     refreshSearchMemory(x: number, y: number, radius: number): void {
+        // A new food source makes nearby cells worth exploring again.
         this.searchTarget = undefined;
         this.visitedCellHistory = this.visitedCellHistory.filter(cell => {
             const [cellX, cellY] = cell.split(",").map(Number);
@@ -267,6 +302,7 @@ export class Agent {
     private rememberCurrentCell(): void {
         const cell = this.cellKey(this.x, this.y);
         this.visitedCellHistory.push(cell);
+        // Keep only recent exploration so agents can revisit old areas instead of looping forever.
         if (this.visitedCellHistory.length > MAX_VISITED_CELLS) {
             this.visitedCellHistory.shift();
         }
@@ -290,22 +326,37 @@ export class Agent {
         world: World,
     ): { x: number; y: number } | undefined {
         if (!this.searchTarget || this.exploredCells.has(this.cellKey(this.searchTarget.x, this.searchTarget.y))) {
-            let nearestUnexploredCells: { x: number; y: number }[] = [];
-            let nearestDistance = Infinity;
+            // Choose randomly among equally near unexplored cells to avoid a fixed search bias.
+            const nearestUnexploredCells: { x: number; y: number }[] = [];
+            const maxDistance = Math.max(
+                Math.abs(this.x),
+                Math.abs(world.xSize - 1 - this.x),
+            ) + Math.max(
+                Math.abs(this.y),
+                Math.abs(world.ySize - 1 - this.y),
+            );
 
-            for (let y = 0; y < world.ySize; y += 1) {
-                for (let x = 0; x < world.xSize; x += 1) {
-                    if (this.exploredCells.has(this.cellKey(x, y))) {
+            // Search outward by Manhattan distance; stop once the nearest ring has candidates.
+            for (let distance = 0; distance <= maxDistance; distance += 1) {
+                const minY = Math.max(0, this.y - distance);
+                const maxY = Math.min(world.ySize - 1, this.y + distance);
+                for (let y = minY; y <= maxY; y += 1) {
+                    const horizontalDistance = distance - Math.abs(y - this.y);
+                    if (horizontalDistance < 0) {
                         continue;
                     }
+                    const minX = Math.max(0, this.x - horizontalDistance);
+                    const maxX = Math.min(world.xSize - 1, this.x + horizontalDistance);
+                    for (let x = minX; x <= maxX; x += 1) {
+                        if (this.exploredCells.has(this.cellKey(x, y))) {
+                            continue;
+                        }
 
-                    const distance = Math.abs(x - this.x) + Math.abs(y - this.y);
-                    if (distance < nearestDistance) {
-                        nearestDistance = distance;
-                        nearestUnexploredCells = [{ x, y }];
-                    } else if (distance === nearestDistance) {
                         nearestUnexploredCells.push({ x, y });
                     }
+                }
+                if (nearestUnexploredCells.length > 0) {
+                    break;
                 }
             }
 
@@ -352,6 +403,7 @@ export class Agent {
 
     private collectResources(world: World, collectedResourceCells: Set<string>): void {
         const cellKey = `${this.x},${this.y}`;
+        // At most one resource can be taken from a cell during a turn, even with multiple agents.
         if (collectedResourceCells.has(cellKey)) {
             return;
         }
@@ -368,32 +420,49 @@ export class Agent {
             return;
         }
         collectedResourceCells.add(cellKey);
+        // Resources are a stack: remove only the first matching item, leaving the rest for later.
         world.resources.splice(resourceIndex, 1);
 
-        if (resource.resourceType === "food") {
+        if (resource.resourceType === RESOURCE_TYPES.food) {
             this.energy = Math.min(MAX_ENERGY, this.energy + FOOD_ENERGY_GAIN);
             this.experience += FOOD_EXPERIENCE_GAIN;
             if (this.experience % FOODS_PER_MATERIAL_SPAWN === 0) {
+                // Every few food experiences produce materials, with bonus output as experience grows.
                 const materialCount = MINIMUM_MATERIALS_PER_SPAWN +
                     Math.floor(this.experience / EXPERIENCE_PER_BONUS_MATERIAL);
                 for (let i = 0; i < materialCount; i += 1) {
                     world.resources.push({
                         ...randomPosition(world),
-                        resourceType: "material",
+                        resourceType: RESOURCE_TYPES.material,
                     });
                 }
             }
         } else {
             this.materials += MATERIALS_PER_RESOURCE;
             if (this.materials >= MATERIALS_PER_MACHINE) {
+                // Carry any surplus forward and place the new producer where it was built.
                 this.materials -= MATERIALS_PER_MACHINE;
-                world.machines.push({
+                const machine: Machine = {
                     x: this.x,
                     y: this.y,
                     turnsUntilFood: MACHINE_FOOD_INTERVAL,
                     productionsRemaining: MACHINE_PRODUCTION_COUNT,
                     owner: this,
-                });
+                };
+                const adjacentMachine = world.machines.find(existing =>
+                    Math.abs(existing.x - machine.x) + Math.abs(existing.y - machine.y) <= 1 &&
+                    !world.producerOverheats.some(overheat =>
+                        overheat.first === existing || overheat.second === existing,
+                    ),
+                );
+                world.machines.push(machine);
+                if (adjacentMachine) {
+                    world.producerOverheats.push({
+                        first: adjacentMachine,
+                        second: machine,
+                        turnsRemaining: PRODUCER_OVERHEAT_TURNS,
+                    });
+                }
             }
         }
     }
@@ -416,6 +485,7 @@ function initializeWorld(maxAgents: number, maxResources: number, width: number,
 
     const randomInteger = (maxExclusive: number): number => Math.floor(Math.random() * maxExclusive);
     const bounds = { xSize: width, ySize: height };
+    // Add one because randomInteger's upper bound is exclusive and maxAgents is inclusive here.
     const agentCount = randomInteger(maxAgents - INITIAL_MIN_AGENTS + 1) + INITIAL_MIN_AGENTS;
     const agents = Array.from({ length: agentCount }, () => {
         const position = randomPosition(bounds);
@@ -423,17 +493,29 @@ function initializeWorld(maxAgents: number, maxResources: number, width: number,
     });
     const resources: Resource[] = Array.from({ length: INITIAL_RESOURCE_COUNT }, (_, index) => ({
         ...randomPosition(bounds),
-        resourceType: index < INITIAL_FOOD_COUNT ? "food" : "material",
+        resourceType: index < INITIAL_FOOD_COUNT ? RESOURCE_TYPES.food : RESOURCE_TYPES.material,
     }));
     const extraResourceCount = randomInteger(maxResources + 1);
     for (let i = 0; i < extraResourceCount; i += 1) {
         resources.push({
             ...randomPosition(bounds),
-            resourceType: Math.random() < RANDOM_FOOD_PROBABILITY ? "food" : "material",
+            resourceType: Math.random() < RANDOM_FOOD_PROBABILITY
+                ? RESOURCE_TYPES.food
+                : RESOURCE_TYPES.material,
         });
     }
 
-    return { agents, resources, machines: [], foodMessages: [], xSize: width, ySize: height, turn: 0 };
+    return {
+        agents,
+        resources,
+        machines: [],
+        producerOverheats: [],
+        explosions: [],
+        foodMessages: [],
+        xSize: width,
+        ySize: height,
+        turn: 0,
+    };
 }
 
 function createInitialWorld(): World {
@@ -446,12 +528,39 @@ function createInitialWorld(): World {
 }
 
 export function updateWorld(world: World): void {
+    // A completely occupied grid is terminal; don't advance timers or mutate the world.
     if (isWorldFull(world)) {
         return;
     }
 
+    // Explosion positions are one-turn events; the browser owns their frame animation.
+    world.explosions = [];
     world.turn += 1;
 
+    // Tick each overheating pair before production; at zero, remove both producers together.
+    const activeOverheats: ProducerOverheat[] = [];
+    for (const overheat of world.producerOverheats) {
+        overheat.turnsRemaining -= 1;
+        if (overheat.turnsRemaining > 0) {
+            activeOverheats.push(overheat);
+            continue;
+        }
+
+        const firstExists = world.machines.includes(overheat.first);
+        const secondExists = world.machines.includes(overheat.second);
+        if (firstExists && secondExists) {
+            world.machines = world.machines.filter(machine =>
+                machine !== overheat.first && machine !== overheat.second,
+            );
+            world.explosions.push({
+                x: (overheat.first.x + overheat.second.x) / 2,
+                y: (overheat.first.y + overheat.second.y) / 2,
+            });
+        }
+    }
+    world.producerOverheats = activeOverheats;
+
+    // Producers act before agents, so newly produced food is available this turn.
     for (const machine of world.machines) {
         machine.turnsUntilFood -= 1;
         if (machine.turnsUntilFood > 0) {
@@ -460,7 +569,7 @@ export function updateWorld(world: World): void {
 
         for (let i = 0; i < MACHINE_FOOD_PER_PRODUCTION; i += 1) {
             const position = randomPosition(world);
-            world.resources.push({ ...position, resourceType: "food" });
+            world.resources.push({ ...position, resourceType: RESOURCE_TYPES.food });
             machine.owner.refreshSearchMemory(position.x, position.y, SIGHT_RANGE);
         }
         machine.productionsRemaining -= 1;
@@ -468,31 +577,43 @@ export function updateWorld(world: World): void {
     }
     world.machines = world.machines.filter(machine => machine.productionsRemaining > 0);
 
+    // Snapshot the turn's agents so newborns do not act or reproduce immediately.
     const agentsAtTurnStart = [...world.agents];
-    const canReproduce = agentsAtTurnStart.filter(agent => agent.energy > 0).length < POPULATION_BREEDING_TARGET;
+    let livingPopulation = agentsAtTurnStart.reduce(
+        (count, agent) => count + Number(agent.energy > 0),
+        0,
+    );
+    const canReproduce = livingPopulation < POPULATION_BREEDING_TARGET;
     const collectedResourceCells = new Set<string>();
     agentsAtTurnStart.forEach(agent => agent.decide(world, canReproduce, collectedResourceCells));
     // Keep cooperative reports only while their food remains in the world.
     world.foodMessages = world.foodMessages.filter(message => hasFoodAt(world, message));
 
     const pairedAgents = new Set<Agent>();
-    let livingPopulation = agentsAtTurnStart.filter(agent => agent.energy > 0).length;
     for (let i = 0; i < agentsAtTurnStart.length; i += 1) {
         const first = agentsAtTurnStart[i];
         if (!first.readyToReproduce || pairedAgents.has(first)) {
             continue;
         }
 
-        const second = agentsAtTurnStart.slice(i + 1).find(agent =>
-            !pairedAgents.has(agent) &&
-            agent.readyToReproduce &&
-            agent.x === first.x &&
-            agent.y === first.y,
-        );
+        let second: Agent | undefined;
+        for (let j = i + 1; j < agentsAtTurnStart.length; j += 1) {
+            const candidate = agentsAtTurnStart[j];
+            if (
+                !pairedAgents.has(candidate) &&
+                candidate.readyToReproduce &&
+                candidate.x === first.x &&
+                candidate.y === first.y
+            ) {
+                second = candidate;
+                break;
+            }
+        }
         if (!second) {
             continue;
         }
 
+        // A parent can breed only once per turn; pairing is recorded after success.
         // Linear population pressure reaches zero breeding chance at the configured target.
         const breedingChance = Math.max(0, 1 - livingPopulation / POPULATION_BREEDING_TARGET);
         if (Math.random() >= breedingChance) {
@@ -513,6 +634,7 @@ export function updateWorld(world: World): void {
 }
 
 export function isWorldFull(world: World): boolean {
+    // Count unique occupied cells, not entities: stacked items still share one cell.
     const occupiedCells = new Set<string>();
     for (const agent of world.agents) {
         occupiedCells.add(`${agent.x},${agent.y}`);
@@ -535,14 +657,22 @@ type RenderState = {
     population: number;
     breedingAvailable: boolean;
     animationDurationMs: number;
-    agents: { x: number; y: number; energy: number; hasReachedReproductionReadiness: boolean }[];
+    agents: {
+        x: number;
+        y: number;
+        energy: number;
+        hasReachedReproductionReadiness: boolean;
+        deadTurns?: number;
+    }[];
     resources: Resource[];
     machines: { x: number; y: number }[];
+    explosions: Position[];
     finished: boolean;
     gridFull: boolean;
 }
 
 function getRenderState(world: World): RenderState {
+    // Send only data the browser needs; internal search histories stay server-side.
     const population = world.agents.filter(agent => agent.energy > 0).length;
     const gridFull = isWorldFull(world);
     return {
@@ -559,9 +689,16 @@ function getRenderState(world: World): RenderState {
             y: agent.y,
             energy: agent.energy,
             hasReachedReproductionReadiness: agent.hasReachedReproductionReadiness,
+            deadTurns: agent.energy <= 0
+                ? Math.min(
+                    DEAD_AGENT_MARKER_LIFETIME_TURNS,
+                    world.turn - (agent.deadAtTurn ?? world.turn),
+                )
+                : undefined,
         })),
         resources: world.resources,
         machines: world.machines.map(({ x, y }) => ({ x, y })),
+        explosions: world.explosions,
         finished: population === 0 || gridFull,
         gridFull,
     };
@@ -583,6 +720,7 @@ async function runWorld(world: World): Promise<void> {
         }
     };
 
+    // HTTP serves the page; WebSocket carries state updates and reset commands.
     Deno.serve({ port: WEB_SERVER_PORT }, async request => {
         const url = new URL(request.url);
         if (url.pathname === "/ws") {
@@ -590,7 +728,7 @@ async function runWorld(world: World): Promise<void> {
             clients.add(socket);
             socket.addEventListener("open", () => socket.send(JSON.stringify(getRenderState(world))));
             socket.addEventListener("message", event => {
-                if (event.data === "reset") {
+                if (event.data === RESET_REQUEST) {
                     resetWorld(world);
                     broadcastWorldState();
                 }
@@ -604,10 +742,11 @@ async function runWorld(world: World): Promise<void> {
                 headers: { "content-type": "text/html; charset=utf-8" },
             });
         }
-        return new Response("Not found", { status: 404 });
+        return new Response("Not found", { status: NOT_FOUND_STATUS });
     });
 
     console.log(`Open http://localhost:${WEB_SERVER_PORT} to view the simulation.`);
+    // Keep the server authoritative: advance once per tick, then publish the current state.
     while (true) {
         if (world.agents.some(agent => agent.energy > 0) && !isWorldFull(world)) {
             updateWorld(world);

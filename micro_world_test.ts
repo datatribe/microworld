@@ -5,6 +5,8 @@ function createWorld(agents: Agent[], xSize = 40, ySize = 40): World {
         agents,
         resources: [],
         machines: [],
+        producerOverheats: [],
+        explosions: [],
         foodMessages: [],
         xSize,
         ySize,
@@ -53,6 +55,21 @@ Deno.test("nearby agents do not make an agent avoid its resource target", () => 
         if (agent.x !== 20 || agent.y !== 19) {
             throw new Error(
                 `Expected agent to move toward material despite nearby agent, got (${agent.x}, ${agent.y})`,
+            );
+        }
+    });
+});
+
+Deno.test("agents explore toward the nearest unexplored cell", () => {
+    withRandomValue(0, () => {
+        const agent = new Agent(20, 20);
+        const world = createWorld([agent]);
+
+        agent.decide(world, false);
+
+        if (agent.x !== 20 || agent.y !== 19) {
+            throw new Error(
+                `Expected agent to move toward a nearest unexplored cell, got (${agent.x}, ${agent.y})`,
             );
         }
     });
@@ -206,6 +223,92 @@ Deno.test("overlapping indicators do not make a grid full", () => {
             "Expected overlapping indicators in one cell to leave empty cells",
         );
     }
+});
+
+Deno.test("adjacent producers overheat and explode together ten turns after construction", () => {
+    withRandomValue(0, () => {
+        const agents = [new Agent(1, 1), new Agent(2, 1)];
+        agents.forEach(agent => agent.materials = 1);
+        agents[0].energy = 0;
+        const world = createWorld(agents, 5, 5);
+        const producerCount = () => world.machines.length;
+        world.resources = [
+            { x: 1, y: 1, resourceType: "material" },
+            { x: 2, y: 1, resourceType: "material" },
+        ];
+
+        agents[0].decide(world, false);
+        agents[1].decide(world, false);
+        if (producerCount() !== 2 || world.producerOverheats.length !== 1) {
+            throw new Error("Expected building adjacent producers to start one overheat countdown");
+        }
+
+        for (let turn = 0; turn < 9; turn += 1) {
+            updateWorld(world);
+            if (producerCount() !== 2) {
+                throw new Error(`Expected both producers to remain after ${turn + 1} turns`);
+            }
+        }
+
+        updateWorld(world);
+
+        if (producerCount() !== 0) {
+            throw new Error("Expected both producers to be removed on the tenth turn");
+        }
+        if (
+            world.explosions.length !== 1 ||
+            world.explosions[0].x !== 1.5 ||
+            world.explosions[0].y !== 1
+        ) {
+            throw new Error("Expected one explosion centered between the producers");
+        }
+    });
+});
+
+Deno.test("stacked producers overheat and explode together ten turns after construction", () => {
+    const agents = [new Agent(1, 1), new Agent(1, 1)];
+    agents.forEach(agent => {
+        agent.energy = 0;
+        agent.materials = 1;
+    });
+    const world = createWorld(agents, 5, 5);
+    const producerCount = () => world.machines.length;
+    world.resources = [
+        { x: 1, y: 1, resourceType: "material" },
+        { x: 1, y: 1, resourceType: "material" },
+    ];
+
+    agents.forEach(agent => agent.decide(world, false));
+
+    if (producerCount() !== 2 || world.producerOverheats.length !== 1) {
+        throw new Error("Expected stacked producers to start one overheat countdown");
+    }
+
+    for (let turn = 0; turn < 10; turn += 1) {
+        updateWorld(world);
+    }
+
+    if (producerCount() !== 0 || world.explosions.length !== 1) {
+        throw new Error("Expected stacked producers to explode together after ten turns");
+    }
+    if (world.explosions[0].x !== 1 || world.explosions[0].y !== 1) {
+        throw new Error("Expected the stacked-producer explosion to be centered in their cell");
+    }
+});
+
+Deno.test("an agent records the turn when its energy reaches zero", () => {
+    withRandomValue(0, () => {
+        const agent = new Agent(2, 2);
+        agent.energy = 1;
+        agent.movementSinceEnergyCost = 29;
+        const world = createWorld([agent], 5, 5);
+
+        updateWorld(world);
+
+        if (agent.energy !== 0 || agent.deadAtTurn !== world.turn) {
+            throw new Error("Expected death turn to be recorded when movement drains the last energy");
+        }
+    });
 });
 
 Deno.test("a full grid does not advance the simulation", () => {

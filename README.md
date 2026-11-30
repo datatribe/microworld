@@ -37,6 +37,8 @@ The server uses port `8000` by default. Change `WEB_SERVER_PORT` near the top of
 * A red heart above the circle marks agents ready to reproduce; hearts disappear
   when the population reaches its breeding cap.
 * The header shows the current turn and living population.
+* A population graph in the canvas's upper-left corner trends population across
+  the last 240 turns and shows the current population.
 * The legend maps agent energy and world entities to their colored markers.
 * Select **Reset** to start a new randomly populated world. This also works
 after the current population has died out.
@@ -60,7 +62,10 @@ at that target.
 * Every second food experience, an agent produces material resources. The amount
 increases with experience: at least 1, plus 1 for every 5 experience.
 * Collecting 2 materials builds a producer. A producer creates food every 30
-turns for up to 5 production cycles.
+turns for up to 4 production cycles.
+* Touching or stacked producers overheat: both are removed after 10 turns, with
+a five-frame explosion displayed between them.
+* Dead-agent markers fade over 100 turns and then disappear.
 * The simulation pauses when no living agents remain or every grid cell has an
 indicator; reset starts another run.
 

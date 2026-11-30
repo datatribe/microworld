@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Micro World</title>
+    <!-- Page styles keep the presentation separate from the simulation script below. -->
     <style>
         :root {
             color-scheme: dark;
@@ -91,7 +92,7 @@
         .material { color: #facc15; }
         .producer { color: #e879f9; }
         .dead { color: #fff; }
-        .agent-indicator, .dead-indicator {
+        .agent-indicator {
             border: 1px solid currentColor;
             border-radius: 50%;
             box-sizing: border-box;
@@ -106,40 +107,118 @@
     </style>
 </head>
 <body>
+    <!-- These elements show connection/status information and provide reset control. -->
     <header>
         <h1>Micro World</h1>
         <div id="stats">Waiting for simulation…</div>
         <div id="status">Connecting</div>
         <button id="reset" type="button" disabled>Reset</button>
     </header>
+    <!-- The canvas is drawn entirely with the browser 2D Canvas API. -->
     <canvas id="world" aria-label="Micro World simulation grid"></canvas>
+    <!-- The legend identifies the symbols and colors used by the renderer. -->
     <section id="legend" aria-label="World legend">
         <span class="legend-item"><span class="marker agent agent-indicator" aria-hidden="true"></span> Agent energy</span>
         <span class="legend-item"><span class="marker food">●</span> Food</span>
         <span class="legend-item"><span class="marker material">◆</span> Material</span>
         <span class="legend-item"><span class="marker producer">⚙︎</span> Producer</span>
-        <span class="legend-item"><span class="marker dead dead-indicator" aria-hidden="true"></span> Dead agent</span>
+        <span class="legend-item"><span class="marker dead" aria-hidden="true">☦</span> Dead agent</span>
     </section>
     <script>
-        const canvas = document.querySelector("#world");
-        const context = canvas.getContext("2d");
-        const stats = document.querySelector("#stats");
-        const status = document.querySelector("#status");
-        const resetButton = document.querySelector("#reset");
-        const colors = {
+        // Shared configuration makes visual choices and protocol strings easy to find.
+        const DOM_SELECTORS = {
+            canvas: "#world",
+            stats: "#stats",
+            status: "#status",
+            reset: "#reset",
+        };
+        const COLORS = {
             agent: "#a4b8fa",
             food: "#4ade80",
             material: "#facc15",
             producer: "#e879f9",
             deadAgent: "#ffffff",
             readyToReproduce: "#ef4444",
+            canvasBackground: "#0b1118",
+            gridEven: "#101a23",
+            gridOdd: "#0e171f",
+            gridStroke: "#263442",
+            shadow: "rgba(0, 0, 0, 0.85)",
         };
+        const SYMBOLS = {
+            food: "●",
+            material: "◆",
+            producer: "⚙︎",
+            readyToReproduce: "♥",
+            deadAgent: "☦",
+        };
+        const RESOURCE_TYPES = {
+            food: "food",
+            material: "material",
+        };
+        const LAYOUT = {
+            canvasMargin: 36,
+            availableWindowRatio: 0.95,
+            minimumFontSize: 8,
+            markerFontHeightFactor: 0.9,
+            markerSpacingFactor: 0.3,
+            cellCenterOffset: 0.5,
+            shadowOffset: 1,
+        };
+        const WEBSOCKET_RECONNECT_DELAY_MS = 1000;
+        const RESET_REQUEST = "reset";
+        const WEBSOCKET_SCHEMES = {
+            secure: "wss:",
+            insecure: "ws:",
+        };
+        const FONT_FAMILY = "ui-monospace, monospace";
+        const TRANSPARENT_COLOR = "transparent";
+        const EXPLOSION_FRAME_COUNT = 5;
+        const EXPLOSION_FRAME_DURATION_MS = 100;
+        const DEAD_AGENT_MARKER_LIFETIME_TURNS = 100;
+        const POPULATION_GRAPH = {
+            width: 360,
+            height: 88,
+            inset: 12,
+            maxSamples: 240,
+            plotLeft: 52,
+            plotTop: 27,
+            plotRight: 10,
+            plotBottom: 12,
+        };
+        const GRAPH_COLORS = {
+            panel: "rgba(8, 15, 23, 0.88)",
+            border: "#526273",
+            grid: "#344454",
+            population: "#4ade80",
+            text: "#e6edf3",
+            mutedText: "#a9b7c6",
+        };
+        const EXPLOSION_FRAME_COLORS = [
+            "#fff3a3",
+            "#ffd166",
+            "#ff9f43",
+            "#ef476f",
+            "#9b5de5",
+        ];
+
+        // Cache page elements once instead of repeatedly querying the DOM while drawing.
+        const canvas = document.querySelector(DOM_SELECTORS.canvas);
+        const context = canvas.getContext("2d");
+        const stats = document.querySelector(DOM_SELECTORS.stats);
+        const status = document.querySelector(DOM_SELECTORS.status);
+        const resetButton = document.querySelector(DOM_SELECTORS.reset);
         let latestState;
         let transitionStartPositions = [];
         let transitionStartedAt = 0;
         let animationFrameQueued = false;
         let socket;
+        let activeExplosions = [];
+        let lastExplosionTurn;
+        let populationHistory = [];
+        const seenExplosionLocations = new Set();
 
+        // Convert elapsed time into a 0-to-1 value for this animation interval.
         function getAnimationProgress(now) {
             if (!latestState || !transitionStartPositions.length) return 1;
             const elapsed = now - transitionStartedAt;
@@ -148,6 +227,7 @@
 
         function getInterpolatedAgentPositions(now) {
             const progress = getAnimationProgress(now);
+            // Smoothstep easing makes movement start and stop without abrupt jumps.
             const easedProgress = progress * progress * (3 - 2 * progress);
             return latestState.agents.map((agent, index) => {
                 const start = transitionStartPositions[index] || agent;
@@ -158,18 +238,85 @@
             });
         }
 
-        function draw(state, agentPositions) {
+        function drawPopulationGraph(state, width, height) {
+            const graphWidth = Math.min(POPULATION_GRAPH.width, width - POPULATION_GRAPH.inset * 2);
+            const graphHeight = Math.min(POPULATION_GRAPH.height, height - POPULATION_GRAPH.inset * 2);
+            const left = POPULATION_GRAPH.inset;
+            const top = POPULATION_GRAPH.inset;
+            const plotLeft = left + POPULATION_GRAPH.plotLeft;
+            const plotTop = top + POPULATION_GRAPH.plotTop;
+            const plotRight = left + graphWidth - POPULATION_GRAPH.plotRight;
+            const plotBottom = top + graphHeight - POPULATION_GRAPH.plotBottom;
+            const minPopulation = populationHistory.length > 0
+                ? Math.min(...populationHistory)
+                : 0;
+            const maxPopulation = populationHistory.length > 0
+                ? Math.max(...populationHistory)
+                : 0;
+            const populationRange = Math.max(1, maxPopulation - minPopulation);
+
+            context.save();
+            context.fillStyle = GRAPH_COLORS.panel;
+            context.fillRect(left, top, graphWidth, graphHeight);
+            context.strokeStyle = GRAPH_COLORS.border;
+            context.lineWidth = 1;
+            context.strokeRect(left, top, graphWidth, graphHeight);
+
+            context.font = `11px ${FONT_FAMILY}`;
+            context.textAlign = "left";
+            context.textBaseline = "top";
+            context.fillStyle = GRAPH_COLORS.text;
+            context.fillText("POPULATION", left + 8, top + 6);
+            context.textAlign = "right";
+            context.fillStyle = GRAPH_COLORS.mutedText;
+            context.fillText(String(state.population), left + graphWidth - 8, top + 6);
+
+            context.font = `10px ${FONT_FAMILY}`;
+            context.textAlign = "left";
+            context.textBaseline = "bottom";
+            context.fillText(`MAX ${maxPopulation}`, left + 8, plotTop + 4);
+            context.fillText(`MIN ${minPopulation}`, left + 8, plotBottom);
+
+            context.strokeStyle = GRAPH_COLORS.grid;
+            context.beginPath();
+            context.moveTo(plotLeft, plotBottom);
+            context.lineTo(plotRight, plotBottom);
+            context.stroke();
+
+            if (populationHistory.length > 0) {
+                context.strokeStyle = GRAPH_COLORS.population;
+                context.lineWidth = 2;
+                context.beginPath();
+                populationHistory.forEach((population, index) => {
+                    const x = populationHistory.length === 1
+                        ? plotRight
+                        : plotLeft + (index / (populationHistory.length - 1)) * (plotRight - plotLeft);
+                    const y = plotBottom -
+                        ((population - minPopulation) / populationRange) * (plotBottom - plotTop);
+                    if (index === 0) {
+                        context.moveTo(x, y);
+                    } else {
+                        context.lineTo(x, y);
+                    }
+                });
+                context.stroke();
+            }
+            context.restore();
+        }
+
+        function draw(state, agentPositions, now = performance.now()) {
+            // Match canvas backing resolution to the device for sharper high-DPI rendering.
             const ratio = window.devicePixelRatio || 1;
-            const margin = 36;
+            const margin = LAYOUT.canvasMargin;
             const gridExtent = state.xSize + state.ySize;
             const bodyStyle = getComputedStyle(document.body);
             const availableWidth = Math.min(
-                window.innerWidth * 0.95,
+                window.innerWidth * LAYOUT.availableWindowRatio,
                 document.body.clientWidth -
                     parseFloat(bodyStyle.paddingLeft) -
                     parseFloat(bodyStyle.paddingRight),
             );
-            const availableHeight = window.innerHeight * 0.95;
+            const availableHeight = window.innerHeight * LAYOUT.availableWindowRatio;
             const cellHeight = Math.min(
                 (availableWidth - margin * 2) / gridExtent,
                 (availableHeight - margin * 2) * 2 / gridExtent,
@@ -182,9 +329,10 @@
             canvas.height = Math.round(height * ratio);
             context.setTransform(ratio, 0, 0, ratio, 0, 0);
 
-            context.fillStyle = "#0b1118";
+            context.fillStyle = COLORS.canvasBackground;
             context.fillRect(0, 0, width, height);
 
+            // Isometric projection maps a logical (x, y) grid to screen coordinates.
             const project = (x, y) => ({
                 x: width / 2 + (x - y) * cellHeight,
                 y: margin + (x + y) * cellHeight / 2,
@@ -199,6 +347,7 @@
                 cells[y][x].push({ symbol, color });
             };
 
+            // Draw a grid diamond for every logical cell, alternating its base color.
             for (let y = 0; y < state.ySize; y += 1) {
                 for (let x = 0; x < state.xSize; x += 1) {
                     const top = project(x, y);
@@ -211,31 +360,36 @@
                     context.lineTo(bottom.x, bottom.y);
                     context.lineTo(left.x, left.y);
                     context.closePath();
-                    context.fillStyle = (x + y) % 2 === 0 ? "#101a23" : "#0e171f";
+                    context.fillStyle = (x + y) % 2 === 0 ? COLORS.gridEven : COLORS.gridOdd;
                     context.fill();
-                    context.strokeStyle = "#263442";
+                    context.strokeStyle = COLORS.gridStroke;
                     context.lineWidth = 1;
                     context.stroke();
                 }
             }
 
-            state.machines.forEach(machine => place(machine.x, machine.y, "⚙︎", colors.producer));
+            // Resources and producers are stored as stacks so overlapping indicators remain visible.
+            state.machines.forEach(machine => place(machine.x, machine.y, SYMBOLS.producer, COLORS.producer));
             state.resources.forEach(resource => place(
                 resource.x,
                 resource.y,
-                resource.resourceType === "food" ? "●" : "◆",
-                resource.resourceType === "food" ? colors.food : colors.material,
+                resource.resourceType === RESOURCE_TYPES.food ? SYMBOLS.food : SYMBOLS.material,
+                resource.resourceType === RESOURCE_TYPES.food ? COLORS.food : COLORS.material,
             ));
 
-            const fontSize = Math.max(8, cellHeight * 0.9);
-            context.font = `${fontSize}px ui-monospace, monospace`;
+            const fontSize = Math.max(
+                LAYOUT.minimumFontSize,
+                cellHeight * LAYOUT.markerFontHeightFactor,
+            );
+            context.font = `${fontSize}px ${FONT_FAMILY}`;
             const drawStack = (position, markers) => {
-                const spacing = fontSize * 0.3;
+                const spacing = fontSize * LAYOUT.markerSpacingFactor;
+                // Limit the stack when many indicators occupy one cell.
                 const maxVisibleMarkers = Math.max(1, Math.floor((cellHeight / 2) / spacing) + 1);
                 const visibleMarkers = markers.slice(0, maxVisibleMarkers);
-                context.shadowColor = "rgba(0, 0, 0, 0.85)";
-                context.shadowOffsetX = 1;
-                context.shadowOffsetY = 1;
+                context.shadowColor = COLORS.shadow;
+                context.shadowOffsetX = LAYOUT.shadowOffset;
+                context.shadowOffsetY = LAYOUT.shadowOffset;
                 for (let index = visibleMarkers.length - 1; index >= 0; index -= 1) {
                     const marker = visibleMarkers[index];
                     context.fillStyle = marker.color;
@@ -246,20 +400,25 @@
                         cellHeight * 2,
                     );
                 }
-                context.shadowColor = "transparent";
+                context.shadowColor = TRANSPARENT_COLOR;
                 context.shadowOffsetX = 0;
                 context.shadowOffsetY = 0;
             };
             const drawAgent = (position, energy) => {
+                // The server may send a dead agent; it is represented by a cross instead.
                 if (energy <= 0) return;
 
                 const radius = cellHeight * state.agentCircleRadiusCellFactor;
-                const normalizedEnergy = Math.max(0, Math.min(1, energy / (state.maxEnergy ?? 10)));
+                // Normalize energy so the same drawing code can use a server-provided maximum.
+                const normalizedEnergy = Math.max(
+                    0,
+                    Math.min(1, energy / state.maxEnergy),
+                );
                 const startAngle = -Math.PI / 2 + (1 - normalizedEnergy) * Math.PI * 2;
 
                 context.beginPath();
                 context.arc(position.x, position.y, radius, 0, Math.PI * 2);
-                context.fillStyle = "#0b1118";
+                context.fillStyle = COLORS.canvasBackground;
                 context.fill();
 
                 if (normalizedEnergy > 0) {
@@ -267,81 +426,65 @@
                     context.moveTo(position.x, position.y);
                     context.arc(position.x, position.y, radius, startAngle, Math.PI * 3 / 2);
                     context.closePath();
-                    context.fillStyle = colors.agent;
+                    context.fillStyle = COLORS.agent;
                     context.fill();
                 }
 
                 context.beginPath();
                 context.arc(position.x, position.y, radius, 0, Math.PI * 2);
-                context.strokeStyle = colors.agent;
+                context.strokeStyle = COLORS.agent;
                 context.lineWidth = Math.max(1, radius * 0.25);
                 context.stroke();
             };
 
+            // Reuse the marker font so the readiness symbol scales with the other indicators.
             const drawReproductionHeart = position => {
                 const radius = cellHeight * state.agentCircleRadiusCellFactor;
-                const heartWidth = radius * 2.8;
-                const heartHeight = radius * 2.3;
-                const heartCenterY = position.y - radius * 1.8;
-                const heartTop = heartCenterY - heartHeight * 0.18;
-                const heartBottom = heartCenterY + heartHeight * 0.5;
-
-                context.beginPath();
-                context.moveTo(position.x, heartBottom);
-                context.bezierCurveTo(
-                    position.x - heartWidth * 0.1,
-                    heartCenterY + heartHeight * 0.25,
-                    position.x - heartWidth * 0.5,
-                    heartCenterY,
-                    position.x - heartWidth * 0.5,
-                    heartTop,
-                );
-                context.bezierCurveTo(
-                    position.x - heartWidth * 0.5,
-                    heartCenterY - heartHeight * 0.65,
-                    position.x - heartWidth * 0.05,
-                    heartCenterY - heartHeight * 0.6,
-                    position.x,
-                    heartCenterY - heartHeight * 0.25,
-                );
-                context.bezierCurveTo(
-                    position.x + heartWidth * 0.05,
-                    heartCenterY - heartHeight * 0.6,
-                    position.x + heartWidth * 0.5,
-                    heartCenterY - heartHeight * 0.65,
-                    position.x + heartWidth * 0.5,
-                    heartTop,
-                );
-                context.bezierCurveTo(
-                    position.x + heartWidth * 0.5,
-                    heartCenterY,
-                    position.x + heartWidth * 0.1,
-                    heartCenterY + heartHeight * 0.25,
-                    position.x,
-                    heartBottom,
-                );
-                context.closePath();
-                context.fillStyle = colors.readyToReproduce;
-                context.fill();
+                const heartY = position.y - radius * 1.8;
+                context.fillStyle = COLORS.readyToReproduce;
+                context.fillText(SYMBOLS.readyToReproduce, position.x, heartY);
             };
-            const drawDeadAgentCross = position => {
-                const radius = cellHeight * state.agentCircleRadiusCellFactor;
+            const drawDeadAgentSymbol = (position, deadTurns) => {
+                context.save();
+                context.globalAlpha = Math.max(
+                    0,
+                    1 - deadTurns / DEAD_AGENT_MARKER_LIFETIME_TURNS,
+                );
+                context.fillStyle = COLORS.deadAgent;
+                context.fillText(SYMBOLS.deadAgent, position.x, position.y);
+                context.restore();
+            };
+            // Each frame grows and fades a burst centered between the overheated producers.
+            const drawExplosion = (position, frame) => {
+                const progress = (frame + 1) / EXPLOSION_FRAME_COUNT;
+                const radius = cellHeight * (0.25 + progress * 0.65);
+                const innerRadius = radius * 0.48;
+                const spikeCount = 8;
+                const rotation = frame * Math.PI / 16;
+
+                context.save();
+                context.globalAlpha = 1 - frame / (EXPLOSION_FRAME_COUNT + 1);
+                context.fillStyle = EXPLOSION_FRAME_COLORS[frame];
                 context.beginPath();
-                context.moveTo(position.x, position.y - radius * 1.35);
-                context.lineTo(position.x, position.y + radius * 1.35);
-                context.moveTo(position.x - radius * 0.4, position.y - radius * 0.8);
-                context.lineTo(position.x + radius * 0.4, position.y - radius * 0.8);
-                context.moveTo(position.x - radius * 0.75, position.y - radius * 0.15);
-                context.lineTo(position.x + radius * 0.75, position.y - radius * 0.15);
-                context.moveTo(position.x - radius * 0.55, position.y + radius * 0.55);
-                context.lineTo(position.x + radius * 0.55, position.y + radius * 0.75);
-                context.strokeStyle = colors.deadAgent;
-                context.lineWidth = Math.max(1.5, radius * 0.35);
-                context.lineCap = "round";
-                context.stroke();
+                for (let point = 0; point < spikeCount * 2; point += 1) {
+                    const angle = rotation + point * Math.PI / spikeCount;
+                    const pointRadius = point % 2 === 0 ? radius : innerRadius;
+                    const x = position.x + Math.cos(angle) * pointRadius;
+                    const y = position.y + Math.sin(angle) * pointRadius;
+                    if (point === 0) {
+                        context.moveTo(x, y);
+                    } else {
+                        context.lineTo(x, y);
+                    }
+                }
+                context.closePath();
+                context.fill();
+                context.restore();
             };
             context.textAlign = "center";
             context.textBaseline = "middle";
+
+            // Integer positions are stationary agents; fractional positions are in-flight motion.
             const movingAgents = [];
             const agentOverlays = [];
             agentPositions.forEach((position, index) => {
@@ -349,6 +492,7 @@
                 const marker = {
                     energy: agent.energy,
                     hasReachedReproductionReadiness: agent.hasReachedReproductionReadiness,
+                    deadTurns: agent.deadTurns,
                 };
                 if (Number.isInteger(position.x) && Number.isInteger(position.y)) {
                     agentCells[position.y][position.x].push(marker);
@@ -357,18 +501,27 @@
                 }
             });
 
+            // Resources are drawn first, so stacked agent markers remain on top.
             for (let y = 0; y < state.ySize; y += 1) {
                 for (let x = 0; x < state.xSize; x += 1) {
                     if (cells[y][x].length > 0) {
-                        drawStack(project(x + 0.5, y + 0.5), cells[y][x]);
+                        drawStack(project(
+                            x + LAYOUT.cellCenterOffset,
+                            y + LAYOUT.cellCenterOffset,
+                        ), cells[y][x]);
                     }
                 }
             }
+
+            // Vertically stack several agents that occupy the same logical cell.
             for (let y = 0; y < state.ySize; y += 1) {
                 for (let x = 0; x < state.xSize; x += 1) {
                     if (agentCells[y][x].length > 0) {
-                        const position = project(x + 0.5, y + 0.5);
-                        const spacing = fontSize * 0.3;
+                        const position = project(
+                            x + LAYOUT.cellCenterOffset,
+                            y + LAYOUT.cellCenterOffset,
+                        );
+                        const spacing = fontSize * LAYOUT.markerSpacingFactor;
                         const maxVisibleAgents = Math.max(1, Math.floor((cellHeight / 2) / spacing) + 1);
                         const visibleAgents = agentCells[y][x].slice(0, maxVisibleAgents);
                         for (let index = visibleAgents.length - 1; index >= 0; index -= 1) {
@@ -380,20 +533,45 @@
                 }
             }
             movingAgents.forEach(({ position, marker }) => {
-                const agentPosition = project(position.x + 0.5, position.y + 0.5);
+                const agentPosition = project(
+                    position.x + LAYOUT.cellCenterOffset,
+                    position.y + LAYOUT.cellCenterOffset,
+                );
                 drawAgent(agentPosition, marker.energy);
                 agentOverlays.push({ position: agentPosition, ...marker });
             });
+
+            // Overlays are drawn last so status symbols sit above agent circles.
             agentOverlays.forEach(agent => {
                 if (agent.energy <= 0) {
-                    drawDeadAgentCross(agent.position);
+                    if (agent.deadTurns < DEAD_AGENT_MARKER_LIFETIME_TURNS) {
+                        drawDeadAgentSymbol(agent.position, agent.deadTurns);
+                    }
                 } else if (state.breedingAvailable && agent.hasReachedReproductionReadiness) {
                     drawReproductionHeart(agent.position);
                 }
             });
 
+            // The explosion center is the midpoint between the two producer cell centers.
+            activeExplosions.forEach(explosion => {
+                const frame = Math.floor(
+                    (now - explosion.startedAt) / EXPLOSION_FRAME_DURATION_MS,
+                );
+                if (frame < EXPLOSION_FRAME_COUNT) {
+                    drawExplosion(
+                        project(
+                            explosion.x + LAYOUT.cellCenterOffset,
+                            explosion.y + LAYOUT.cellCenterOffset,
+                        ),
+                        frame,
+                    );
+                }
+            });
+
+            drawPopulationGraph(state, width, height);
+
             stats.textContent =
-                `World ${state.xSize} × ${state.ySize} · Turn ${state.turn} · Population ${state.population}`;
+                `World ${state.xSize} × ${state.ySize} · Turn ${state.turn}`;
             const gridFull = state.gridFull || (state.finished && state.population > 0);
             status.textContent = gridFull
                 ? "Simulation ended: grid is full"
@@ -402,13 +580,18 @@
                     : "Running";
         }
 
+        // Browser animation is scheduled frame-by-frame rather than with a timer.
         function animate(now) {
             animationFrameQueued = false;
             if (!latestState) return;
 
             const progress = getAnimationProgress(now);
-            draw(latestState, getInterpolatedAgentPositions(now));
-            if (progress < 1) {
+            draw(latestState, getInterpolatedAgentPositions(now), now);
+            // Keep requesting frames while either movement or an explosion is animating.
+            activeExplosions = activeExplosions.filter(explosion =>
+                now - explosion.startedAt < EXPLOSION_FRAME_COUNT * EXPLOSION_FRAME_DURATION_MS,
+            );
+            if (progress < 1 || activeExplosions.length > 0) {
                 animationFrameQueued = true;
                 requestAnimationFrame(animate);
             }
@@ -416,6 +599,32 @@
 
         function receiveState(state) {
             const now = performance.now();
+            const startsNewRun = latestState && state.turn < latestState.turn;
+            if (startsNewRun) {
+                activeExplosions = [];
+                seenExplosionLocations.clear();
+                populationHistory = [];
+            }
+            const isNewTurn = !latestState || state.turn > latestState.turn || startsNewRun;
+            if (isNewTurn) {
+                populationHistory.push(state.population);
+                if (populationHistory.length > POPULATION_GRAPH.maxSamples) {
+                    populationHistory.shift();
+                }
+            }
+            if (state.turn !== lastExplosionTurn) {
+                lastExplosionTurn = state.turn;
+                seenExplosionLocations.clear();
+            }
+            state.explosions.forEach(explosion => {
+                const location = `${explosion.x},${explosion.y}`;
+                if (!seenExplosionLocations.has(location)) {
+                    seenExplosionLocations.add(location);
+                    activeExplosions.push({ ...explosion, startedAt: now });
+                }
+            });
+
+            // A new server turn starts movement; unchanged turns redraw the agents in place.
             const isNextTurn = latestState && state.turn > latestState.turn;
             transitionStartPositions = isNextTurn
                 ? getInterpolatedAgentPositions(now)
@@ -429,7 +638,10 @@
         }
 
         function connect() {
-            const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+            // Use secure WebSockets for HTTPS pages and ordinary WebSockets for HTTP pages.
+            const scheme = location.protocol === "https:"
+                ? WEBSOCKET_SCHEMES.secure
+                : WEBSOCKET_SCHEMES.insecure;
             socket = new WebSocket(`${scheme}//${location.host}/ws`);
             socket.addEventListener("open", () => {
                 status.textContent = "Connected";
@@ -439,13 +651,14 @@
             socket.addEventListener("close", () => {
                 status.textContent = "Disconnected; reconnecting…";
                 resetButton.disabled = true;
-                setTimeout(connect, 1000);
+                setTimeout(connect, WEBSOCKET_RECONNECT_DELAY_MS);
             });
         }
 
+        // Reset is a small protocol message sent over the existing WebSocket.
         resetButton.addEventListener("click", () => {
             if (socket?.readyState === WebSocket.OPEN) {
-                socket.send("reset");
+                socket.send(RESET_REQUEST);
             }
         });
         window.addEventListener("resize", () => {
