@@ -77,4 +77,4 @@ resource and producer rates, initial world dimensions and population limits,
 agent circle size, simulation tick interval, and server port.
 
 ## About This Project
-I used the free tokens available via github to vibe-code this over a couple of days.  It started small with fairly dumb agents that just roamed and happened upon food.  Gradually the rules for behavior and the world were developed, reaching the pincale of cooperating agents.  This is laying the ground work for future efforts with small, cooperative agents that are given a defined problem space and set of rules to follow to further explore cooperative processing of tasks.
+This project was developed using free GitHub tokens over a few days. It began with simple agents that roamed randomly and gradually evolved to include cooperative behaviors, reaching the pinnacle of agent cooperation. The current implementation lays the groundwork for future experiments with small, cooperative agents that are given a defined problem space and set of rules to further explore cooperative problem solving.
