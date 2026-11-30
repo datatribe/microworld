@@ -36,9 +36,9 @@ The server uses port `8000` by default. Change `WEB_SERVER_PORT` near the top of
 * Agent circles show remaining energy with a clockwise-clearing fill.
 * A red heart above the circle marks agents ready to reproduce; hearts disappear
   when the population reaches its breeding cap.
-* The header shows the current turn and living population.
-* A population graph in the canvas's upper-left corner trends population across
-  the last 240 turns and shows the current population.
+* The header shows the current turn. Three canvas graphs track population,
+  producer count, and agents currently ready to mate over the last 240 turns.
+  Each graph displays its current, minimum, and maximum values.
 * The legend maps agent energy and world entities to their colored markers.
 * Select **Reset** to start a new randomly populated world. This also works
 after the current population has died out.

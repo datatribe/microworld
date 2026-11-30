@@ -655,6 +655,8 @@ type RenderState = {
     agentCircleRadiusCellFactor: number;
     turn: number;
     population: number;
+    producers: number;
+    readyToMate: number;
     breedingAvailable: boolean;
     animationDurationMs: number;
     agents: {
@@ -673,7 +675,16 @@ type RenderState = {
 
 function getRenderState(world: World): RenderState {
     // Send only data the browser needs; internal search histories stay server-side.
-    const population = world.agents.filter(agent => agent.energy > 0).length;
+    let population = 0;
+    let readyToMate = 0;
+    for (const agent of world.agents) {
+        if (agent.energy > 0) {
+            population += 1;
+        }
+        if (agent.readyToReproduce) {
+            readyToMate += 1;
+        }
+    }
     const gridFull = isWorldFull(world);
     return {
         xSize: world.xSize,
@@ -682,6 +693,8 @@ function getRenderState(world: World): RenderState {
         agentCircleRadiusCellFactor: AGENT_CIRCLE_RADIUS_CELL_FACTOR,
         turn: world.turn,
         population,
+        producers: world.machines.length,
+        readyToMate,
         breedingAvailable: population < POPULATION_BREEDING_TARGET,
         animationDurationMs: SIMULATION_STEP_DELAY_MS,
         agents: world.agents.map(agent => ({

@@ -163,7 +163,7 @@
             markerFontHeightFactor: 0.9,
             markerSpacingFactor: 0.3,
             cellCenterOffset: 0.5,
-            shadowOffset: 1,
+            shadowOffset: 3,
         };
         const WEBSOCKET_RECONNECT_DELAY_MS = 1000;
         const RESET_REQUEST = "reset";
@@ -176,8 +176,9 @@
         const EXPLOSION_FRAME_COUNT = 5;
         const EXPLOSION_FRAME_DURATION_MS = 100;
         const DEAD_AGENT_MARKER_LIFETIME_TURNS = 100;
-        const POPULATION_GRAPH = {
-            width: 360,
+        const TIME_SERIES_GRAPH = {
+            populationWidth: 360,
+            secondaryWidth: 360,
             height: 88,
             inset: 12,
             maxSamples: 240,
@@ -191,6 +192,8 @@
             border: "#526273",
             grid: "#344454",
             population: "#4ade80",
+            producers: "#e879f9",
+            readyToMate: "#ef4444",
             text: "#e6edf3",
             mutedText: "#a9b7c6",
         };
@@ -215,7 +218,11 @@
         let socket;
         let activeExplosions = [];
         let lastExplosionTurn;
-        let populationHistory = [];
+        const graphHistories = {
+            population: [],
+            producers: [],
+            readyToMate: [],
+        };
         const seenExplosionLocations = new Set();
 
         // Convert elapsed time into a 0-to-1 value for this animation interval.
@@ -238,22 +245,22 @@
             });
         }
 
-        function drawPopulationGraph(state, width, height) {
-            const graphWidth = Math.min(POPULATION_GRAPH.width, width - POPULATION_GRAPH.inset * 2);
-            const graphHeight = Math.min(POPULATION_GRAPH.height, height - POPULATION_GRAPH.inset * 2);
-            const left = POPULATION_GRAPH.inset;
-            const top = POPULATION_GRAPH.inset;
-            const plotLeft = left + POPULATION_GRAPH.plotLeft;
-            const plotTop = top + POPULATION_GRAPH.plotTop;
-            const plotRight = left + graphWidth - POPULATION_GRAPH.plotRight;
-            const plotBottom = top + graphHeight - POPULATION_GRAPH.plotBottom;
-            const minPopulation = populationHistory.length > 0
-                ? Math.min(...populationHistory)
+        function drawTimeSeriesGraph({ title, value, history, color, x, y, width, height }) {
+            const graphWidth = Math.max(0, width);
+            const graphHeight = Math.max(0, height);
+            const left = x;
+            const top = y;
+            const plotLeft = left + TIME_SERIES_GRAPH.plotLeft;
+            const plotTop = top + TIME_SERIES_GRAPH.plotTop;
+            const plotRight = left + graphWidth - TIME_SERIES_GRAPH.plotRight;
+            const plotBottom = top + graphHeight - TIME_SERIES_GRAPH.plotBottom;
+            const minimum = history.length > 0
+                ? Math.min(...history)
                 : 0;
-            const maxPopulation = populationHistory.length > 0
-                ? Math.max(...populationHistory)
+            const maximum = history.length > 0
+                ? Math.max(...history)
                 : 0;
-            const populationRange = Math.max(1, maxPopulation - minPopulation);
+            const range = Math.max(1, maximum - minimum);
 
             context.save();
             context.fillStyle = GRAPH_COLORS.panel;
@@ -266,16 +273,16 @@
             context.textAlign = "left";
             context.textBaseline = "top";
             context.fillStyle = GRAPH_COLORS.text;
-            context.fillText("POPULATION", left + 8, top + 6);
+            context.fillText(title, left + 8, top + 6);
             context.textAlign = "right";
             context.fillStyle = GRAPH_COLORS.mutedText;
-            context.fillText(String(state.population), left + graphWidth - 8, top + 6);
+            context.fillText(String(value), left + graphWidth - 8, top + 6);
 
             context.font = `10px ${FONT_FAMILY}`;
             context.textAlign = "left";
             context.textBaseline = "bottom";
-            context.fillText(`MAX ${maxPopulation}`, left + 8, plotTop + 4);
-            context.fillText(`MIN ${minPopulation}`, left + 8, plotBottom);
+            context.fillText(`MAX ${maximum}`, left + 8, plotTop + 4);
+            context.fillText(`MIN ${minimum}`, left + 8, plotBottom);
 
             context.strokeStyle = GRAPH_COLORS.grid;
             context.beginPath();
@@ -283,20 +290,20 @@
             context.lineTo(plotRight, plotBottom);
             context.stroke();
 
-            if (populationHistory.length > 0) {
-                context.strokeStyle = GRAPH_COLORS.population;
+            if (history.length > 0 && plotRight > plotLeft && plotBottom > plotTop) {
+                context.strokeStyle = color;
                 context.lineWidth = 2;
                 context.beginPath();
-                populationHistory.forEach((population, index) => {
-                    const x = populationHistory.length === 1
+                history.forEach((sample, index) => {
+                    const pointX = history.length === 1
                         ? plotRight
-                        : plotLeft + (index / (populationHistory.length - 1)) * (plotRight - plotLeft);
-                    const y = plotBottom -
-                        ((population - minPopulation) / populationRange) * (plotBottom - plotTop);
+                        : plotLeft + (index / (history.length - 1)) * (plotRight - plotLeft);
+                    const pointY = plotBottom -
+                        ((sample - minimum) / range) * (plotBottom - plotTop);
                     if (index === 0) {
-                        context.moveTo(x, y);
+                        context.moveTo(pointX, pointY);
                     } else {
-                        context.lineTo(x, y);
+                        context.lineTo(pointX, pointY);
                     }
                 });
                 context.stroke();
@@ -568,7 +575,52 @@
                 }
             });
 
-            drawPopulationGraph(state, width, height);
+            const graphAvailableWidth = width - TIME_SERIES_GRAPH.inset * 2 - 12;
+            const populationGraphWidth = Math.min(
+                TIME_SERIES_GRAPH.populationWidth,
+                graphAvailableWidth * 0.67,
+            );
+            const secondaryGraphWidth = Math.min(
+                TIME_SERIES_GRAPH.secondaryWidth,
+                graphAvailableWidth - populationGraphWidth,
+            );
+            const graphHeight = Math.max(
+                0,
+                Math.min(
+                    TIME_SERIES_GRAPH.height,
+                    (height - TIME_SERIES_GRAPH.inset * 3) / 2,
+                ),
+            );
+            drawTimeSeriesGraph({
+                title: "POPULATION",
+                value: state.population,
+                history: graphHistories.population,
+                color: GRAPH_COLORS.population,
+                x: TIME_SERIES_GRAPH.inset,
+                y: TIME_SERIES_GRAPH.inset,
+                width: populationGraphWidth,
+                height: graphHeight,
+            });
+            drawTimeSeriesGraph({
+                title: "PRODUCERS",
+                value: state.producers,
+                history: graphHistories.producers,
+                color: GRAPH_COLORS.producers,
+                x: width - TIME_SERIES_GRAPH.inset - secondaryGraphWidth,
+                y: TIME_SERIES_GRAPH.inset,
+                width: secondaryGraphWidth,
+                height: graphHeight,
+            });
+            drawTimeSeriesGraph({
+                title: "READY TO MATE",
+                value: state.readyToMate,
+                history: graphHistories.readyToMate,
+                color: GRAPH_COLORS.readyToMate,
+                x: TIME_SERIES_GRAPH.inset,
+                y: height - TIME_SERIES_GRAPH.inset - graphHeight,
+                width: secondaryGraphWidth,
+                height: graphHeight,
+            });
 
             stats.textContent =
                 `World ${state.xSize} × ${state.ySize} · Turn ${state.turn}`;
@@ -603,13 +655,15 @@
             if (startsNewRun) {
                 activeExplosions = [];
                 seenExplosionLocations.clear();
-                populationHistory = [];
+                Object.values(graphHistories).forEach(history => history.splice(0));
             }
             const isNewTurn = !latestState || state.turn > latestState.turn || startsNewRun;
             if (isNewTurn) {
-                populationHistory.push(state.population);
-                if (populationHistory.length > POPULATION_GRAPH.maxSamples) {
-                    populationHistory.shift();
+                for (const [key, history] of Object.entries(graphHistories)) {
+                    history.push(state[key]);
+                    if (history.length > TIME_SERIES_GRAPH.maxSamples) {
+                        history.shift();
+                    }
                 }
             }
             if (state.turn !== lastExplosionTurn) {
