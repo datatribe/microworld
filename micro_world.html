@@ -33,7 +33,9 @@
             margin: 0;
         }
 
-        #reset {
+        #play,
+        #reset,
+        #pause {
             background: #2563eb;
             border: 0;
             border-radius: 5px;
@@ -43,11 +45,15 @@
             padding: 8px 14px;
         }
 
-        #reset:hover {
+        #play:hover,
+        #reset:hover,
+        #pause:hover {
             background: #1d4ed8;
         }
 
-        #reset:disabled {
+        #play:disabled,
+        #reset:disabled,
+        #pause:disabled {
             cursor: not-allowed;
             opacity: 0.6;
         }
@@ -107,11 +113,13 @@
     </style>
 </head>
 <body>
-    <!-- These elements show connection/status information and provide reset control. -->
+    <!-- These elements show connection/status information and provide play/pause/reset control. -->
     <header>
         <h1>Micro World</h1>
         <div id="stats">Waiting for simulation…</div>
         <div id="status">Connecting</div>
+        <button id="play" type="button" disabled>Play</button>
+        <button id="pause" type="button" disabled>Pause</button>
         <button id="reset" type="button" disabled>Reset</button>
     </header>
     <!-- The canvas is drawn entirely with the browser 2D Canvas API. -->
@@ -130,6 +138,8 @@
             canvas: "#world",
             stats: "#stats",
             status: "#status",
+            play: "#play",
+            pause: "#pause",
             reset: "#reset",
         };
         const COLORS = {
@@ -167,6 +177,9 @@
         };
         const WEBSOCKET_RECONNECT_DELAY_MS = 1000;
         const RESET_REQUEST = "reset";
+        const PAUSE_REQUEST = "pause";
+        const RESUME_REQUEST = "resume";
+        const PLAY_REQUEST = "play";
         const WEBSOCKET_SCHEMES = {
             secure: "wss:",
             insecure: "ws:",
@@ -191,9 +204,10 @@
             panel: "rgba(8, 15, 23, 0.88)",
             border: "#526273",
             grid: "#344454",
-            population: "#4ade80",
+            population: "#a4b8fa",
             producers: "#e879f9",
             readyToMate: "#ef4444",
+            food: "#4ade80",
             text: "#e6edf3",
             mutedText: "#a9b7c6",
         };
@@ -205,13 +219,160 @@
             "#9b5de5",
         ];
 
+        // ---- Audio cues ---------------------------------------------------
+        // Each simulation event maps to a sound asset under resources/audio.
+        // The samples and their pitch variants are in place, and playEventSound()
+        // decodes and plays them through the Web Audio API; a console log is kept
+        // alongside so the pipeline stays observable (see getSoundBuffer below).
+        const SOUND_ASSET_BASE = "resources/audio/";
+        const PITCH_NOTES = ["", "_p1_c#", "_p2_d#", "_p3_f#", "_p4_g#", "_p5_a#"];
+        const RICHNESS_TARGET = 120;
+        // How the pitch range opens up with population. < 1 is convex, so variety
+        // appears early and the most frequent cue (food being eaten) is already
+        // varied well below full population; 1 is linear; > 1 is concave,
+        // reserving variety for a busy world.
+        const PITCH_RANGE_CURVE = 0.5;
+        // Each event is "attached to" an entity whose population drives the
+        // richness of its tone range. Agent- and resource-event sounds borrow
+        // the agent population (food and material are constantly consumed and
+        // stack, so their own counts are not meaningful); producer sounds use
+        // the producer population. The pitch list ascends base -> p1..p5; a
+        // population of RICHNESS_TARGET unlocks the full range. producer_
+        // explosion is the one exception: instead of brighter variants it has
+        // a single longer (2x) alternate that joins the range as producers grow.
+        const EVENT_SOUNDS = {
+            food_eaten:         { label: "Food eaten",         stem: "food_eaten",         population: "agent" },
+            material_picked_up: { label: "Material picked up",  stem: "material_picked_up", population: "agent" },
+            producer_spawned:   { label: "Producer spawned",    stem: "producer_spawned",   population: "producer" },
+            producer_explosion: { label: "Producer explosion",  stem: "producer_explosion", population: "producer", alternate: "producer_explosion_2x.mp3" },
+            agent_sighting:     { label: "Agent sighting",      stem: "agent_sighting",     population: "agent" },
+            agent_mate:         { label: "Agent mating",        stem: "agent_mate",         population: "agent" },
+            agent_dies:         { label: "Agent died",          stem: "agent_dies",         population: "agent" },
+            food_produced:      { label: "Food produced",       stem: "food_appears",       population: "agent" },
+        };
+
+        // The ordered pitch files for an event: an ascending base -> p1..p5
+        // scale, or, for producer_explosion, the base plus its longer 2x alternate.
+        function pitchFilesFor(sound) {
+            if (sound.alternate) {
+                return [sound.stem + ".mp3", sound.alternate];
+            }
+            return PITCH_NOTES.map((suffix) => `${sound.stem}${suffix}.mp3`);
+        }
+        // How many pitch files are "in range" for a driving population. The
+        // range opens up as a convex function of population (PITCH_RANGE_CURVE
+        // < 1 biases variety toward lower populations) so the most frequent cue —
+        // food being eaten — clearly uses the pitch variations well before full
+        // population, reaching the entire range at RICHNESS_TARGET. Only the base
+        // tone plays at zero population.
+        function availablePitches(population, total) {
+            if (total <= 1) return total;
+            const fraction = Math.min(1, population / RICHNESS_TARGET);
+            const opened = Math.pow(fraction, PITCH_RANGE_CURVE);
+            return Math.max(1, Math.round(opened * (total - 1)) + 1);
+        }
+        // The driving population: producers use the producer count, everything
+        // else the agent count. Falls back to 0 before any state has arrived.
+        function drivingPopulation(sound) {
+            const count = sound.population === "producer"
+                ? latestState?.producers
+                : latestState?.population;
+            return typeof count === "number" ? count : 0;
+        }
+        let audioContext = null;
+
+        // Browsers start the AudioContext suspended until a user gesture, so it is
+        // created lazily and resumed on first interaction so cues are allowed to play.
+        function ensureAudioContext() {
+            if (audioContext) return audioContext;
+            try {
+                const Ctx = window.AudioContext || window.webkitAudioContext;
+                if (!Ctx) {
+                    console.warn("[audio] Web Audio API unavailable; running log-only.");
+                    return null;
+                }
+                audioContext = new Ctx();
+            } catch (err) {
+                console.warn("[audio] AudioContext failed to initialize:", err);
+                audioContext = null;
+            }
+            return audioContext;
+        }
+        function resumeAudioContext() {
+            if (audioContext && audioContext.state === "suspended") {
+                audioContext.resume().catch(() => {});
+            }
+        }
+        window.addEventListener("pointerdown", resumeAudioContext);
+        window.addEventListener("touchstart", resumeAudioContext);
+
+        // Audio cues: decode each sample once and replay it through a gain node so
+        // overlapping events don't clip. A console log is kept so the event pipeline
+        // stays observable, and playback degrades to log-only when Web Audio is
+        // unavailable or a sample fails to load.
+        const SOUND_GAIN = 0.6;
+        const soundBuffers = {};
+        function getSoundBuffer(file) {
+            if (soundBuffers[file]) return Promise.resolve(soundBuffers[file]);
+            const ctx = ensureAudioContext();
+            if (!ctx) return Promise.resolve(null);
+            return fetch(SOUND_ASSET_BASE + encodeURIComponent(file))
+                .then((response) => {
+                    if (!response.ok) throw new Error("HTTP " + response.status);
+                    return response.arrayBuffer();
+                })
+                .then((arrayBuffer) => ctx.decodeAudioData(arrayBuffer))
+                .then((decoded) => {
+                    soundBuffers[file] = decoded;
+                    return decoded;
+                })
+                .catch((err) => {
+                    console.warn("[audio] failed to load", SOUND_ASSET_BASE + file, err);
+                    return null;
+                });
+        }
+        function playEventSound(event) {
+            const sound = EVENT_SOUNDS[event && event.type];
+            if (!sound) return;
+            // Pick a pitch from the range unlocked by the driving population, so
+            // the soundscape grows richer as the world fills.
+            const pitchFiles = pitchFilesFor(sound);
+            const range = availablePitches(drivingPopulation(sound), pitchFiles.length);
+            const file = pitchFiles[Math.floor(Math.random() * range)];
+            const ctx = ensureAudioContext();
+            resumeAudioContext();
+            console.log(
+                `[sound] ${sound.label} · ${event.type} @ turn ${event.turn}` +
+                ` [${event.x},${event.y}] → ${SOUND_ASSET_BASE}${file}`,
+            );
+            if (!ctx) return;
+            getSoundBuffer(file).then((buffer) => {
+                if (!buffer) return;
+                const source = ctx.createBufferSource();
+                source.buffer = buffer;
+                const gain = ctx.createGain();
+                gain.gain.value = SOUND_GAIN;
+                source.connect(gain).connect(ctx.destination);
+                source.start();
+            });
+        }
+        function fireEventSounds(events) {
+            if (!events || events.length === 0) return;
+            for (const event of events) playEventSound(event);
+        }
+        // -------------------------------------------------------------------
+
         // Cache page elements once instead of repeatedly querying the DOM while drawing.
         const canvas = document.querySelector(DOM_SELECTORS.canvas);
         const context = canvas.getContext("2d");
         const stats = document.querySelector(DOM_SELECTORS.stats);
         const status = document.querySelector(DOM_SELECTORS.status);
         const resetButton = document.querySelector(DOM_SELECTORS.reset);
+        const playButton = document.querySelector(DOM_SELECTORS.play);
+        const pauseButton = document.querySelector(DOM_SELECTORS.pause);
         let latestState;
+        let isPaused = false;
+        let isStarted = false;
         let transitionStartPositions = [];
         let transitionStartedAt = 0;
         let animationFrameQueued = false;
@@ -222,6 +383,7 @@
             population: [],
             producers: [],
             readyToMate: [],
+            food: [],
         };
         const seenExplosionLocations = new Set();
 
@@ -621,15 +783,29 @@
                 width: secondaryGraphWidth,
                 height: graphHeight,
             });
+            drawTimeSeriesGraph({
+                title: "FOOD",
+                value: state.food,
+                history: graphHistories.food,
+                color: GRAPH_COLORS.food,
+                x: width - TIME_SERIES_GRAPH.inset - secondaryGraphWidth,
+                y: height - TIME_SERIES_GRAPH.inset - graphHeight,
+                width: secondaryGraphWidth,
+                height: graphHeight,
+            });
 
             stats.textContent =
                 `World ${state.xSize} × ${state.ySize} · Turn ${state.turn}`;
             const gridFull = state.gridFull || (state.finished && state.population > 0);
-            status.textContent = gridFull
-                ? "Simulation ended: grid is full"
-                : state.finished
-                    ? "Simulation ended: all agents have died"
-                    : "Running";
+            status.textContent = !state.started
+                ? "Ready — press Play"
+                : state.paused
+                    ? "Paused"
+                    : gridFull
+                        ? "Simulation ended: grid is full"
+                        : state.finished
+                            ? "Simulation ended: all agents have died"
+                            : "Running";
         }
 
         // Browser animation is scheduled frame-by-frame rather than with a timer.
@@ -678,6 +854,10 @@
                 }
             });
 
+            // Play a sound cue per event this turn (see EVENT_SOUNDS).
+            fireEventSounds(state.events);
+            (state.explosions ?? []).forEach(playEventSound);
+
             // A new server turn starts movement; unchanged turns redraw the agents in place.
             const isNextTurn = latestState && state.turn > latestState.turn;
             transitionStartPositions = isNextTurn
@@ -685,6 +865,13 @@
                 : state.agents.map(agent => ({ x: agent.x, y: agent.y }));
             latestState = state;
             transitionStartedAt = now;
+            // The server is authoritative for the pause/start flags; mirror them on
+            // the buttons. Play is a one-shot start, so it stays disabled once the
+            // world has started until the next reset re-enables it.
+            isPaused = state.paused;
+            isStarted = state.started;
+            pauseButton.textContent = isPaused ? "Resume" : "Pause";
+            updateControlButtons();
             if (!animationFrameQueued) {
                 animationFrameQueued = true;
                 requestAnimationFrame(animate);
@@ -699,20 +886,45 @@
             socket = new WebSocket(`${scheme}//${location.host}/ws`);
             socket.addEventListener("open", () => {
                 status.textContent = "Connected";
-                resetButton.disabled = false;
+                updateControlButtons();
             });
             socket.addEventListener("message", event => receiveState(JSON.parse(event.data)));
             socket.addEventListener("close", () => {
                 status.textContent = "Disconnected; reconnecting…";
-                resetButton.disabled = true;
+                updateControlButtons();
                 setTimeout(connect, WEBSOCKET_RECONNECT_DELAY_MS);
             });
         }
 
-        // Reset is a small protocol message sent over the existing WebSocket.
+        // Gate the control buttons on the connection and the server's start flag:
+        // Play starts the (initially paused) world, so it is only enabled before a
+        // run has started; Pause/Resume are only enabled once a run is active.
+        function updateControlButtons() {
+            const connected = socket && socket.readyState === WebSocket.OPEN;
+            resetButton.disabled = !connected;
+            playButton.disabled = !connected || isStarted;
+            pauseButton.disabled = !connected || !isStarted;
+        }
+
+        // Play is a one-shot start: it starts the paused world and, being a user
+        // gesture, is where the AudioContext is created and resumed so the browser's
+        // autoplay policy lets the sound cues play.
+        playButton.addEventListener("click", () => {
+            ensureAudioContext();
+            resumeAudioContext();
+            if (socket?.readyState === WebSocket.OPEN) {
+                socket.send(PLAY_REQUEST);
+            }
+        });
+        // Reset returns the world to its initial paused state, which re-enables Play.
         resetButton.addEventListener("click", () => {
             if (socket?.readyState === WebSocket.OPEN) {
                 socket.send(RESET_REQUEST);
+            }
+        });
+        pauseButton.addEventListener("click", () => {
+            if (socket?.readyState === WebSocket.OPEN) {
+                socket.send(isPaused ? RESUME_REQUEST : PAUSE_REQUEST);
             }
         });
         window.addEventListener("resize", () => {

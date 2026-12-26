@@ -1,0 +1,7 @@
+{
+    "fmt": {
+        "indentWidth": 4,
+        "singleQuote": true,
+        "include": ["**/*.ts", "**/*.tsx"]
+    }
+}
