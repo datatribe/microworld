@@ -125,13 +125,8 @@
     <!-- The canvas is drawn entirely with the browser 2D Canvas API. -->
     <canvas id="world" aria-label="Micro World simulation grid"></canvas>
     <!-- The legend identifies the symbols and colors used by the renderer. -->
-    <section id="legend" aria-label="World legend">
-        <span class="legend-item"><span class="marker agent agent-indicator" aria-hidden="true"></span> Agent energy</span>
-        <span class="legend-item"><span class="marker food">●</span> Food</span>
-        <span class="legend-item"><span class="marker material">◆</span> Material</span>
-        <span class="legend-item"><span class="marker producer">⚙︎</span> Producer</span>
-        <span class="legend-item"><span class="marker dead" aria-hidden="true">☦</span> Dead agent</span>
-    </section>
+    <!-- Populated from the actual sprites by buildSpriteLegend(). -->
+    <section id="legend" aria-label="World legend"></section>
     <script>
         // Shared configuration makes visual choices and protocol strings easy to find.
         const DOM_SELECTORS = {
@@ -218,6 +213,444 @@
             "#ef476f",
             "#9b5de5",
         ];
+
+        // ---- v2: Amiga 500 EHB 64-colour palette -------------------------
+        // The Amiga OCS/ECS has no fixed palette, but the EXTRA-HALFBRITE (EHB)
+        // mode doubles a 32-colour base by appending 32 half-bright variants
+        // (each RGB channel shifted right one bit). That is the "32 colours with
+        // 32 half-tones" the art direction calls for: 64 colours total. The base
+        // 32 below are tuned to the rural scene (sky, mountains, paddy, rice,
+        // wood, metal, fire, stone); the 32 half-tones are derived.
+        const PALETTE_BASE = [
+            "#000000", // 0  black
+            "#1a1a2a", // 1  near-black (smoke)
+            "#2c3a48", // 2  mountain shadow
+            "#415466", // 3  mountain
+            "#5c7080", // 4  mountain light / mist
+            "#1a2740", // 5  deep sky
+            "#2d4368", // 6  sky
+            "#466aa0", // 7  sky light
+            "#86a9cf", // 8  pale sky
+            "#b9d2e6", // 9  haze
+            "#16241a", // 10 paddy dark
+            "#244a2c", // 11 paddy
+            "#357040", // 12 paddy light
+            "#4e9a58", // 13 grass
+            "#6fbf74", // 14 grass light
+            "#17323f", // 15 water dark
+            "#28556a", // 16 water
+            "#3f7d92", // 17 water light
+            "#8a6d3a", // 18 stem
+            "#c9a24a", // 19 rice gold
+            "#ecd27a", // 20 rice bright
+            "#3a2a1a", // 21 wood dark
+            "#5c4326", // 22 wood
+            "#85603a", // 23 thatch
+            "#4a4a4a", // 24 metal dark
+            "#767676", // 25 metal
+            "#a6a6a6", // 26 metal light
+            "#d0d0d0", // 27 metal highlight
+            "#ff6b35", // 28 flame
+            "#ffb347", // 29 flame bright
+            "#b0301a", // 30 ember
+            "#f2f2f2", // 31 white
+        ];
+        function halfBright(hex) {
+            const n = parseInt(hex.slice(1), 16);
+            const r = ((n >> 16) & 0xff) >> 1;
+            const g = ((n >> 8) & 0xff) >> 1;
+            const b = (n & 0xff) >> 1;
+            return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, "0")}`;
+        }
+        // 32 base + 32 half-bright = 64. Indices 0-31 are base, 32-63 half-bright.
+        const PALETTE = [
+            ...PALETTE_BASE,
+            ...PALETTE_BASE.map(halfBright),
+        ];
+        // Semantic names map onto the 32 base indices (half-tones are 32 + base).
+        const C = {
+            black: 0, nearBlack: 1,
+            mtnShadow: 2, mtn: 3, mtnLight: 4,
+            skyDeep: 5, sky: 6, skyLight: 7, skyPale: 8, haze: 9,
+            paddyDark: 10, paddy: 11, paddyLight: 12,
+            grass: 13, grassLight: 14,
+            waterDark: 15, water: 16, waterLight: 17,
+            stem: 18, rice: 19, riceBright: 20,
+            woodDark: 21, wood: 22, thatch: 23,
+            metalDark: 24, metal: 25, metalLight: 26, metalHi: 27,
+            flame: 28, flameBright: 29, ember: 30, white: 31,
+        };
+
+        // ---- v2: pixel sprites ------------------------------------------
+        // Each sprite is a grid of characters; '.' and ' ' are transparent and
+        // every other character looks up a palette index in the sprite's legend.
+        // Sprites are pre-rendered to a 1px-per-cell offscreen canvas and drawn
+        // scaled with smoothing off, so they stay crisp and pixelated.
+        const SPRITES = {
+            // food: a rice plant — gold grain heads on a green stalk.
+            rice: {
+                legend: { g: C.paddyLight, G: C.grass, s: C.stem, y: C.rice, Y: C.riceBright },
+                rows: [
+                    "....Y....",
+                    "...YyY...",
+                    "...yyy...",
+                    "..gYyyg..",
+                    "..gyygy..",
+                    "...yy....",
+                    "...yy....",
+                    "...ss....",
+                    "...ss....",
+                    "..gsg....",
+                    ".gGGGGg..",
+                ],
+            },
+            // material: a chunky metal nugget.
+            nugget: {
+                legend: { d: C.metalDark, m: C.metal, l: C.metalLight, h: C.metalHi },
+                rows: [
+                    "..ddm..",
+                    ".dmmml.",
+                    "dmlmlhd",
+                    "dmmllhd",
+                    ".dmmmlh",
+                    ".dmmmd.",
+                    "..dmd..",
+                ],
+            },
+            // producer: a small windmill (tower + cap + sail).
+            windmill: {
+                legend: { w: C.wood, W: C.thatch, b: C.metalLight, d: C.woodDark, f: C.rice },
+                rows: [
+                    "..b.....b..",
+                    "...b...b...",
+                    "....b.b....",
+                    "....bwb....",
+                    "...b.w.b...",
+                    "..b.wWw.b..",
+                    "...wWWw....",
+                    "...wwww....",
+                    "...w.f.w...",
+                    "...wwww....",
+                    ".wwwwwwww..",
+                    ".wwwsswww..",
+                    ".wwwsswww..",
+                ],
+            },
+            // agent: a small peasant / pawn figure.
+            peasant: {
+                legend: { h: C.thatch, s: C.rice, b: C.wood, l: C.woodDark },
+                rows: [
+                    "..hhh..",
+                    ".hhhhh.",
+                    "..sss..",
+                    ".bbbbb.",
+                    ".bbbbb.",
+                    ".bbbbb.",
+                    "..bbb..",
+                    "..l.l..",
+                    "..l.l..",
+                    ".ll.ll.",
+                    ".l...l.",
+                ],
+            },
+            // dead agent: a small tombstone on a mound of dirt.
+            tombstone: {
+                legend: { s: C.metal, S: C.metalLight, b: C.woodDark },
+                rows: [
+                    "...s...",
+                    "...s...",
+                    ".sssss.",
+                    "...s...",
+                    "...s...",
+                    "..bbb..",
+                    ".bbbbb.",
+                    "bbbbbbb",
+                    "bbbbbbb",
+                ],
+            },
+            // a producer that has caught fire: a flame that grows as it burns.
+            burn: {
+                legend: { e: C.ember, f: C.flame, F: C.flameBright, s: C.nearBlack },
+                rows: [
+                    "....s....",
+                    "....F....",
+                    "...fFf...",
+                    "..ffFff..",
+                    "..fFffF..",
+                    ".ffFFfff.",
+                    ".ffFFFf..",
+                    "..ffFf...",
+                    "..eefe...",
+                    ".eeeeee..",
+                ],
+            },
+        };
+        const spriteCanvasCache = new Map();
+        function getSpriteCanvas(name, frame = 0) {
+            const key = name + (frame > 0 ? `:${frame}` : "");
+            if (spriteCanvasCache.has(key)) return spriteCanvasCache.get(key);
+            const def = SPRITES[name];
+            if (!def) return null;
+            const rows = Array.isArray(def.rows[0])
+                ? def.rows[frame % def.rows.length]
+                : def.rows;
+            const h = rows.length;
+            const w = Math.max(...rows.map(row => row.length));
+            const cv = document.createElement("canvas");
+            cv.width = w;
+            cv.height = h;
+            const c = cv.getContext("2d");
+            c.imageSmoothingEnabled = false;
+            for (let y = 0; y < h; y++) {
+                const row = rows[y];
+                for (let x = 0; x < row.length; x++) {
+                    const ch = row[x];
+                    if (ch === "." || ch === " ") continue;
+                    const idx = def.legend[ch];
+                    if (idx == null) continue;
+                    c.fillStyle = PALETTE[idx % PALETTE.length];
+                    c.fillRect(x, y, 1, 1);
+                }
+            }
+            spriteCanvasCache.set(key, cv);
+            return cv;
+        }
+        // Draw a sprite anchored at a screen point. "bottom" drops its base on
+        // screenY (so figures stand on the tile); "center" centres it on the point.
+        function drawSprite(name, screenX, screenY, scale, frame = 0, anchor = "bottom") {
+            const cv = getSpriteCanvas(name, frame);
+            if (!cv) return;
+            const px = Math.ceil(cv.width * scale);
+            const py = Math.ceil(cv.height * scale);
+            const dx = anchor === "center" ? screenX - px / 2 : screenX;
+            const dy = anchor === "bottom" ? screenY - py : screenY;
+            context.imageSmoothingEnabled = false;
+            context.drawImage(cv, dx, dy, px, py);
+        }
+
+        // ---- v2: sprite legend ------------------------------------------
+        // The legend shows the actual sprites (not glyphs) so it matches the scene.
+        // Each sprite's 1px canvas is turned into a pixelated <img> at a uniform
+        // height so the row stays even.
+        const LEGEND_ITEMS = [
+            { sprite: "windmill", label: "Mill" },
+            { sprite: "peasant", label: "Peasant" },
+            { sprite: "rice", label: "Food" },
+            { sprite: "nugget", label: "Material" },
+            { sprite: "tombstone", label: "Dead" },
+            { sprite: "burn", label: "Fire" },
+        ];
+        function buildSpriteLegend() {
+            const legendEl = document.getElementById("legend");
+            if (!legendEl) return;
+            const targetH = 26; // uniform height keeps the legend row even
+            legendEl.innerHTML = LEGEND_ITEMS.map(item => {
+                const cv = getSpriteCanvas(item.sprite, 0);
+                if (!cv) return "";
+                const scale = targetH / cv.height;
+                return `
+                    <span class="legend-item">
+                        <img class="legend-sprite" src="${cv.toDataURL()}" alt="${item.label}"
+                            width="${Math.round(cv.width * scale)}" height="${targetH}"
+                            style="image-rendering: pixelated;" />
+                        ${item.label}
+                    </span>`;
+            }).join("");
+        }
+        buildSpriteLegend();
+
+        // ---- v2: scene background (isometric terraced paddy + mountains) --
+        // A smooth height field, quantised into bands, gives the stepped look of
+        // terraced rice paddies; some bands hold water. No grid lines are drawn.
+        const TERRACE_BANDS = 6;
+        function terraceHeight(x, y, xSize, ySize) {
+            const nx = x / Math.max(1, xSize);
+            const ny = y / Math.max(1, ySize);
+            return 0.5
+                + 0.3 * Math.sin(nx * 6.0 + ny * 1.5)
+                + 0.15 * Math.cos(ny * 5.0 - nx * 2.0);
+        }
+        function terraceColorIndex(elev, x, y) {
+            const band = Math.min(TERRACE_BANDS - 1, Math.floor(elev * TERRACE_BANDS));
+            // A handful of terraces are flooded (water), the rest are green paddy.
+            const flooded = ((x * 3 + y * 7 + band) % 5) === 0;
+            if (flooded) return C.water + (band % 2);
+            const shades = [C.paddyDark, C.paddy, C.paddyLight, C.grass, C.grassLight, C.grassLight];
+            return shades[band % shades.length];
+        }
+        // ---- v2: terraced paddy ground --------------------------------------
+        // The ground is a smooth height field quantised into terraces. Each tile is
+        // a filled diamond with a little texture (a "stamp") and, on its down-hill
+        // (SW/SE) edge, a sliver of exposed topsoil where the terrace steps down or
+        // water sits below. No uniform grid lines: an edge is only drawn where the
+        // colour actually changes, so terraces read as land, not a grid.
+        const TOPSOIL = C.wood; // exposed soil on a terrace bank
+        function tileKind(idx) {
+            if (idx === C.water || idx === C.water + 1) return "water";
+            if (idx === C.grass || idx === C.grassLight) return "grass";
+            return "paddy";
+        }
+        // A faint, deterministic detail so a tile is never a flat fill.
+        function stampTile(kind, x, y, cx, cy, halfW, halfH) {
+            const seed = (x * 131 + y * 57) % 97;
+            context.save();
+            context.lineWidth = 1;
+            if (kind === "water") {
+                context.strokeStyle = PALETTE[C.waterLight];
+                context.globalAlpha = 0.5;
+                const ry = cy + halfH * 0.1;
+                context.beginPath();
+                context.moveTo(cx - halfW * 0.35, ry);
+                context.quadraticCurveTo(cx, ry + halfH * 0.2, cx + halfW * 0.35, ry);
+                context.stroke();
+            } else if (kind === "grass") {
+                context.strokeStyle = PALETTE[C.paddyDark];
+                context.globalAlpha = 0.4;
+                for (let i = 0; i < 3; i += 1) {
+                    const bx = cx + (i - 1) * halfW * 0.4 + (seed % 3) * 0.4;
+                    const by = cy + halfH * 0.15;
+                    context.beginPath();
+                    context.moveTo(bx, by);
+                    context.lineTo(bx + 0.4, by - halfH * 0.35);
+                    context.stroke();
+                }
+            } else {
+                // paddy: a couple of rice-plant specks
+                context.fillStyle = PALETTE[C.rice];
+                context.globalAlpha = 0.5;
+                for (let i = 0; i < 2; i += 1) {
+                    const sx = cx + (i - 0.5) * halfW * 0.5 + (seed % 4) * 0.3;
+                    context.fillRect(sx, cy - halfH * 0.15, 1, 1.5);
+                }
+            }
+            context.restore();
+        }
+        function drawPaddy(state, project, cellHeight) {
+            const { xSize, ySize } = state;
+            for (let y = 0; y < ySize; y += 1) {
+                for (let x = 0; x < xSize; x += 1) {
+                    const top = project(x, y);
+                    const right = project(x + 1, y);
+                    const bottom = project(x + 1, y + 1);
+                    const left = project(x, y + 1);
+                    const idx = terraceColorIndex(terraceHeight(x, y, xSize, ySize), x, y);
+                    const kind = tileKind(idx);
+                    // Fill the diamond. Water tiles get a slightly curving (pooled) edge
+                    // via rounded corners; land tiles stay sharp.
+                    context.beginPath();
+                    if (kind === "water") {
+                        context.moveTo((top.x + right.x) / 2, (top.y + right.y) / 2);
+                        context.quadraticCurveTo(right.x, right.y, (right.x + bottom.x) / 2, (right.y + bottom.y) / 2);
+                        context.quadraticCurveTo(bottom.x, bottom.y, (bottom.x + left.x) / 2, (bottom.y + left.y) / 2);
+                        context.quadraticCurveTo(left.x, left.y, (left.x + top.x) / 2, (left.y + top.y) / 2);
+                        context.quadraticCurveTo(top.x, top.y, (top.x + right.x) / 2, (top.y + right.y) / 2);
+                    } else {
+                        context.moveTo(top.x, top.y);
+                        context.lineTo(right.x, right.y);
+                        context.lineTo(bottom.x, bottom.y);
+                        context.lineTo(left.x, left.y);
+                    }
+                    context.closePath();
+                    context.fillStyle = PALETTE[idx];
+                    context.fill();
+
+                    // Texture stamp (a little more detail than a flat fill).
+                    stampTile(kind, x, y, top.x, top.y + cellHeight * 0.5, cellHeight, cellHeight * 0.5);
+
+                    // Down-hill neighbours: SW = (x, y+1), SE = (x+1, y). A terrace bank
+                    // of exposed topsoil shows on a grass tile's front edge where the
+                    // colour steps down or water sits below.
+                    const swIdx = y + 1 < ySize ? terraceColorIndex(terraceHeight(x, y + 1, xSize, ySize), x, y + 1) : idx;
+                    const seIdx = x + 1 < xSize ? terraceColorIndex(terraceHeight(x + 1, y, xSize, ySize), x + 1, y) : idx;
+                    if (kind === "grass") {
+                        const swStep = swIdx !== idx || swIdx === C.water || swIdx === C.water + 1;
+                        const seStep = seIdx !== idx || seIdx === C.water || seIdx === C.water + 1;
+                        if (swStep || seStep) {
+                            context.strokeStyle = PALETTE[TOPSOIL];
+                            context.lineWidth = Math.max(1, cellHeight * 0.07);
+                            context.beginPath();
+                            if (swStep) {
+                                context.moveTo(left.x, left.y);
+                                context.lineTo(bottom.x, bottom.y);
+                            }
+                            if (seStep) {
+                                context.moveTo(bottom.x, bottom.y);
+                                context.lineTo(right.x, right.y);
+                            }
+                            context.stroke();
+                        }
+                    }
+                }
+            }
+        }
+        // A single jagged mountain ridge rising from the paddy's back edge into the
+        // sky. Deterministic so it does not shimmer frame to frame.
+        function drawMountainLayer(width, baseY, color, ampFrac, seed, freq) {
+            context.fillStyle = PALETTE[color];
+            context.beginPath();
+            context.moveTo(0, baseY);
+            for (let x = 0; x <= width; x += 4) {
+                const n = Math.sin(x * freq + seed) * 0.6 + Math.sin(x * freq * 2.3 + seed * 1.7) * 0.4;
+                const y = baseY - ampFrac * (0.5 + 0.5 * n) * baseY;
+                context.lineTo(x, y);
+            }
+            context.lineTo(width, baseY);
+            context.closePath();
+            context.fill();
+        }
+        // Sky (banded, strictly palette colours) plus three layered mountain
+        // silhouettes. There is no horizon line: the back edge of the paddy is
+        // where sky meets ground, and the mountains rise straight into the sky.
+        function drawSkyAndMountains(width, groundY) {
+            context.fillStyle = PALETTE[C.skyDeep];
+            context.fillRect(0, 0, width, groundY);
+            context.fillStyle = PALETTE[C.sky];
+            context.fillRect(0, groundY * 0.55, width, groundY * 0.45);
+            context.fillStyle = PALETTE[C.skyPale];
+            context.fillRect(0, groundY * 0.82, width, groundY * 0.13);
+            context.fillStyle = PALETTE[C.haze];
+            context.fillRect(0, groundY * 0.95, width, groundY * 0.05);
+            drawMountainLayer(width, groundY, C.mtnLight, 0.5, 23, 0.017);
+            drawMountainLayer(width, groundY, C.mtn, 0.75, 41, 0.023);
+            drawMountainLayer(width, groundY, C.mtnShadow, 1.0, 59, 0.031);
+        }
+
+        // ---- v2: lofi canopy wrapping texture ---------------------------
+        // The area the paddy grid doesn't cover (the ground around the diamond) is
+        // filled with a small, low-detail foliage motif tiled (wrapped) across it, so
+        // it reads as jungle canopy rather than a flat fill. The tile is about the
+        // stamp scale (cellHeight) to match the per-tile stamps on the board. Rendered
+        // once into an offscreen canvas and used as a repeating pattern. Corner dots
+        // are half-placed so the repeat tiles seamlessly.
+        let canopyPatternCache = null;
+        function getCanopyPattern(cellHeight) {
+            if (canopyPatternCache) return canopyPatternCache;
+            const T = Math.max(6, Math.round(cellHeight * 0.6));
+            const pc = document.createElement("canvas");
+            pc.width = T; pc.height = T;
+            const p = pc.getContext("2d");
+            p.fillStyle = PALETTE[C.paddy];
+            p.fillRect(0, 0, T, T);
+            const greens = [C.paddyDark, C.paddyLight, C.grass, C.grassLight];
+            // The diagonal dots pitch to the isometric grid-boundary angle — the 2:1
+            // projection (screenY = (x+y)*cellHeight/2, screenX = (x-y)*cellHeight) gives
+            // edges at atan(0.5) ≈ 26.57°, not 45° — and every dot is a half-height
+            // ellipse (vertical size cut by 50%).
+            const marks = [
+                [0, 0, 0.9, 0], [T, 0, 0.9, 0], [0, T, 0.9, 0], [T, T, 0.9, 0],
+                [0.5 * T, 0.5 * T, 1.1, 3],
+                [0.25 * T, 0.625 * T, 0.7, 1], [0.75 * T, 0.375 * T, 0.8, 2],
+            ];
+            for (const [mx, my, mr, gi] of marks) {
+                const r = Math.max(1, mr * T * 0.13);
+                p.beginPath();
+                p.ellipse(mx, my, r, r * 0.5, 0, 0, Math.PI * 2);
+                p.fillStyle = PALETTE[greens[gi % greens.length]];
+                p.fill();
+            }
+            canopyPatternCache = context.createPattern(pc, "repeat");
+            return canopyPatternCache;
+        }
 
         // ---- Audio cues ---------------------------------------------------
         // Each simulation event maps to a sound asset under resources/audio.
@@ -490,21 +923,31 @@
                 (availableWidth - margin * 2) / gridExtent,
                 (availableHeight - margin * 2) * 2 / gridExtent,
             );
+            const paddyHeight = (state.xSize + state.ySize) * cellHeight / 2;
+            // Room above the paddy for sky and mountains; the paddy drops below it.
+            const skyHeight = Math.max(120, paddyHeight * 0.4);
             const width = gridExtent * cellHeight + margin * 2;
-            const height = (state.xSize + state.ySize) * cellHeight / 2 + margin * 2;
+            const height = paddyHeight + margin * 2 + skyHeight;
             canvas.style.width = `${width}px`;
             canvas.style.height = `${height}px`;
             canvas.width = Math.round(width * ratio);
             canvas.height = Math.round(height * ratio);
             context.setTransform(ratio, 0, 0, ratio, 0, 0);
 
-            context.fillStyle = COLORS.canvasBackground;
+            // The paddy's back edge (its top vertex) sits below the sky band.
+            const groundY = margin + skyHeight;
+            // A lofi canopy texture wraps the area the paddy grid doesn't cover, so the
+            // ground around the diamond reads as jungle rather than a flat fill.
+            context.fillStyle = getCanopyPattern(cellHeight);
             context.fillRect(0, 0, width, height);
+            // Sky plus layered mountains behind the paddy; there is no horizon line.
+            drawSkyAndMountains(width, groundY, skyHeight);
 
-            // Isometric projection maps a logical (x, y) grid to screen coordinates.
+            // Isometric projection maps a logical (x, y) grid to screen coordinates;
+            // the y offset drops the whole grid into the paddy below the sky.
             const project = (x, y) => ({
                 x: width / 2 + (x - y) * cellHeight,
-                y: margin + (x + y) * cellHeight / 2,
+                y: groundY + (x + y) * cellHeight / 2,
             });
             const cells = Array.from({ length: state.ySize }, () =>
                 Array.from({ length: state.xSize }, () => []),
@@ -512,38 +955,19 @@
             const agentCells = Array.from({ length: state.ySize }, () =>
                 Array.from({ length: state.xSize }, () => []),
             );
-            const place = (x, y, symbol, color) => {
-                cells[y][x].push({ symbol, color });
+            const place = (x, y, kind) => {
+                cells[y][x].push({ kind });
             };
 
-            // Draw a grid diamond for every logical cell, alternating its base color.
-            for (let y = 0; y < state.ySize; y += 1) {
-                for (let x = 0; x < state.xSize; x += 1) {
-                    const top = project(x, y);
-                    const right = project(x + 1, y);
-                    const bottom = project(x + 1, y + 1);
-                    const left = project(x, y + 1);
-                    context.beginPath();
-                    context.moveTo(top.x, top.y);
-                    context.lineTo(right.x, right.y);
-                    context.lineTo(bottom.x, bottom.y);
-                    context.lineTo(left.x, left.y);
-                    context.closePath();
-                    context.fillStyle = (x + y) % 2 === 0 ? COLORS.gridEven : COLORS.gridOdd;
-                    context.fill();
-                    context.strokeStyle = COLORS.gridStroke;
-                    context.lineWidth = 1;
-                    context.stroke();
-                }
-            }
+            // The ground is an isometric terraced paddy; no grid lines are drawn.
+            drawPaddy(state, project, cellHeight);
 
-            // Resources and producers are stored as stacks so overlapping indicators remain visible.
-            state.machines.forEach(machine => place(machine.x, machine.y, SYMBOLS.producer, COLORS.producer));
+            // Resources and producers are drawn as sprites (rice, nugget, windmill).
+            state.machines.forEach(machine => place(machine.x, machine.y, "windmill"));
             state.resources.forEach(resource => place(
                 resource.x,
                 resource.y,
-                resource.resourceType === RESOURCE_TYPES.food ? SYMBOLS.food : SYMBOLS.material,
-                resource.resourceType === RESOURCE_TYPES.food ? COLORS.food : COLORS.material,
+                resource.resourceType === RESOURCE_TYPES.food ? "rice" : "nugget",
             ));
 
             const fontSize = Math.max(
@@ -551,59 +975,53 @@
                 cellHeight * LAYOUT.markerFontHeightFactor,
             );
             context.font = `${fontSize}px ${FONT_FAMILY}`;
+            const spriteScale = cellHeight * 0.07;
             const drawStack = (position, markers) => {
-                const spacing = fontSize * LAYOUT.markerSpacingFactor;
+                const spacing = spriteScale * 1.5;
                 // Limit the stack when many indicators occupy one cell.
                 const maxVisibleMarkers = Math.max(1, Math.floor((cellHeight / 2) / spacing) + 1);
                 const visibleMarkers = markers.slice(0, maxVisibleMarkers);
+                context.save();
                 context.shadowColor = COLORS.shadow;
                 context.shadowOffsetX = LAYOUT.shadowOffset;
                 context.shadowOffsetY = LAYOUT.shadowOffset;
                 for (let index = visibleMarkers.length - 1; index >= 0; index -= 1) {
                     const marker = visibleMarkers[index];
-                    context.fillStyle = marker.color;
-                    context.fillText(
-                        marker.symbol,
-                        position.x,
-                        position.y + index * spacing,
-                        cellHeight * 2,
-                    );
+                    drawSprite(marker.kind, position.x, position.y + index * spacing, spriteScale);
                 }
-                context.shadowColor = TRANSPARENT_COLOR;
-                context.shadowOffsetX = 0;
-                context.shadowOffsetY = 0;
+                context.restore();
             };
             const drawAgent = (position, energy) => {
-                // The server may send a dead agent; it is represented by a cross instead.
+                // The server may send a dead agent; it is drawn as a tombstone instead.
                 if (energy <= 0) return;
 
-                const radius = cellHeight * state.agentCircleRadiusCellFactor;
-                // Normalize energy so the same drawing code can use a server-provided maximum.
-                const normalizedEnergy = Math.max(
-                    0,
-                    Math.min(1, energy / state.maxEnergy),
-                );
-                const startAngle = -Math.PI / 2 + (1 - normalizedEnergy) * Math.PI * 2;
+                // A small peasant figure stands on the tile.
+                context.save();
+                context.shadowColor = COLORS.shadow;
+                context.shadowOffsetX = LAYOUT.shadowOffset;
+                context.shadowOffsetY = LAYOUT.shadowOffset;
+                drawSprite("peasant", position.x, position.y, spriteScale * 1.05);
+                context.restore();
 
-                context.beginPath();
-                context.arc(position.x, position.y, radius, 0, Math.PI * 2);
-                context.fillStyle = COLORS.canvasBackground;
-                context.fill();
-
-                if (normalizedEnergy > 0) {
+                // A thin arc at the feet encodes remaining energy.
+                const radius = cellHeight * 0.13;
+                const normalizedEnergy = Math.max(0, Math.min(1, energy / state.maxEnergy));
+                if (normalizedEnergy > 0.2) {
+                    context.save();
+                    context.globalAlpha = 0.75;
                     context.beginPath();
-                    context.moveTo(position.x, position.y);
-                    context.arc(position.x, position.y, radius, startAngle, Math.PI * 3 / 2);
-                    context.closePath();
-                    context.fillStyle = COLORS.agent;
-                    context.fill();
+                    context.arc(
+                        position.x,
+                        position.y,
+                        radius,
+                        -Math.PI / 2,
+                        -Math.PI / 2 + normalizedEnergy * Math.PI * 2,
+                    );
+                    context.strokeStyle = PALETTE[C.riceBright];
+                    context.lineWidth = 1;
+                    context.stroke();
+                    context.restore();
                 }
-
-                context.beginPath();
-                context.arc(position.x, position.y, radius, 0, Math.PI * 2);
-                context.strokeStyle = COLORS.agent;
-                context.lineWidth = Math.max(1, radius * 0.25);
-                context.stroke();
             };
 
             // Reuse the marker font so the readiness symbol scales with the other indicators.
@@ -619,35 +1037,16 @@
                     0,
                     1 - deadTurns / DEAD_AGENT_MARKER_LIFETIME_TURNS,
                 );
-                context.fillStyle = COLORS.deadAgent;
-                context.fillText(SYMBOLS.deadAgent, position.x, position.y);
+                // A small tombstone marks where a peasant has died.
+                drawSprite("tombstone", position.x, position.y, spriteScale * 0.85);
                 context.restore();
             };
-            // Each frame grows and fades a burst centered between the overheated producers.
+            // A producer that overheats burns down: a flame that grows and fades.
             const drawExplosion = (position, frame) => {
                 const progress = (frame + 1) / EXPLOSION_FRAME_COUNT;
-                const radius = cellHeight * (0.25 + progress * 0.65);
-                const innerRadius = radius * 0.48;
-                const spikeCount = 8;
-                const rotation = frame * Math.PI / 16;
-
                 context.save();
                 context.globalAlpha = 1 - frame / (EXPLOSION_FRAME_COUNT + 1);
-                context.fillStyle = EXPLOSION_FRAME_COLORS[frame];
-                context.beginPath();
-                for (let point = 0; point < spikeCount * 2; point += 1) {
-                    const angle = rotation + point * Math.PI / spikeCount;
-                    const pointRadius = point % 2 === 0 ? radius : innerRadius;
-                    const x = position.x + Math.cos(angle) * pointRadius;
-                    const y = position.y + Math.sin(angle) * pointRadius;
-                    if (point === 0) {
-                        context.moveTo(x, y);
-                    } else {
-                        context.lineTo(x, y);
-                    }
-                }
-                context.closePath();
-                context.fill();
+                drawSprite("burn", position.x, position.y, spriteScale * (0.8 + progress * 1.8));
                 context.restore();
             };
             context.textAlign = "center";
